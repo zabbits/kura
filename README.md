@@ -100,7 +100,9 @@ make install
 make run
 ```
 
-`make run` 构建两套界面和 Rust 发布版，并在当前目录启动服务。首次令牌位于 `data/setup-token`。后续可直接运行 `./target/release/luma`，确保 `vips` 和 `exiftool` 可用，或传入 `EXIFTOOL_PATH`。
+`make run` 构建两套界面和 Rust 发布版，并在当前目录启动服务。首次令牌位于 `data/setup-token`。后续使用 `make serve` 直接运行已有产物，沿用 Makefile 的 ExifTool 路径检测。若直接运行 `./target/release/luma`，请确保 `vips` 和 `exiftool` 可用，或传入 `EXIFTOOL_PATH`。
+
+容器构建时，上游 Vite 配置会尝试读取 Git 提交号。构建上下文不包含 Git 元数据，因此日志可能出现 `Failed to get git hash`，站点版本号会留空。Node 也可能提示未提供 `--localstorage-file`。这两条消息不会阻止构建完成。
 
 ```sh
 make check

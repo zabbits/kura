@@ -4,7 +4,7 @@ CARGO ?= cargo
 EXIFTOOL_PATH ?= $(or $(shell command -v exiftool),$(abspath $(firstword $(wildcard ../node_modules/.pnpm/exiftool-vendored.pl*/node_modules/exiftool-vendored.pl/bin/exiftool))),exiftool)
 export EXIFTOOL_PATH
 
-.PHONY: all install web gallery dashboard server run check test browser
+.PHONY: all install web gallery dashboard server run serve check test browser
 all: web server
 
 install:
@@ -23,6 +23,8 @@ server:
 	$(CARGO) build --release --locked
 
 run: all
+
+run serve:
 	./target/release/luma
 
 test:
