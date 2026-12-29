@@ -80,7 +80,7 @@ function SignIn({ setup }: { setup: boolean }) {
                 <input name="token" type="password" required autoComplete="off" />
               </Field>
               <Field label={t('site.name')}>
-                <input name="title" maxLength={100} defaultValue="Luma" required />
+                <input name="title" maxLength={100} defaultValue="Kura" required />
               </Field>
             </>
           )}

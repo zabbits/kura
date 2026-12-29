@@ -187,11 +187,11 @@ impl Source {
             Driver::Local => {
                 check_path(&cfg.photos, &config.prefix).await?;
                 let root = cfg.photos.join(&config.prefix);
-                let path = root.to_str().context("LUMA_PHOTOS must be UTF-8")?;
+                let path = root.to_str().context("KURA_PHOTOS must be UTF-8")?;
                 if fs::try_exists(&root).await? {
-                    check_path(&root, ".luma-tmp").await?;
+                    check_path(&root, ".kura-tmp").await?;
                 }
-                let atomic = root.join(".luma-tmp");
+                let atomic = root.join(".kura-tmp");
                 let builder = services::Fs::default()
                     .root(path)
                     .atomic_write_dir(atomic.to_str().unwrap());
@@ -346,7 +346,7 @@ impl Source {
         if self.matches_existing(key, path, digest).await? {
             return Ok(());
         }
-        self.check_local(".luma-tmp").await?;
+        self.check_local(".kura-tmp").await?;
         let mut input = fs::File::open(path).await?;
         let mut writer = self
             .op

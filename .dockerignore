@@ -1,0 +1,17 @@
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!THIRD_PARTY_NOTICES
+!src/**
+!migrations/**
+!gallery/**
+!dashboard/**
+**/node_modules
+**/dist
+**/target
+**/.env*
+**/.cache
+**/*.local
+**/.git
+**/*.db*

@@ -18,7 +18,7 @@ const localIcons = Object.fromEntries(
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
-  define: { __LUMA_ICONS__: JSON.stringify(localIcons) },
+  define: { __KURA_ICONS__: JSON.stringify(localIcons) },
   base: '/platform/',
   build: { outDir: '../dist/dashboard', emptyOutDir: true },
 })

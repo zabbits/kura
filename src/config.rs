@@ -43,24 +43,24 @@ impl Config {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default.into())
         };
-        let mb: usize = env::var("LUMA_UPLOAD_MB")
+        let mb: usize = env::var("KURA_UPLOAD_MB")
             .unwrap_or_else(|_| "128".into())
             .parse()?;
         ensure!(
             (1..=2048).contains(&mb),
-            "LUMA_UPLOAD_MB must be between 1 and 2048"
+            "KURA_UPLOAD_MB must be between 1 and 2048"
         );
         Ok(Self {
-            bind: env::var("LUMA_BIND")
+            bind: env::var("KURA_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:8080".into())
                 .parse()?,
-            origin: env::var("LUMA_ORIGIN").unwrap_or_else(|_| "http://localhost:8080".into()),
-            data: path("LUMA_DATA", "data"),
-            photos: path("LUMA_PHOTOS", "photos"),
-            web: path("LUMA_WEB", "dist"),
+            origin: env::var("KURA_ORIGIN").unwrap_or_else(|_| "http://localhost:8080".into()),
+            data: path("KURA_DATA", "data"),
+            photos: path("KURA_PHOTOS", "photos"),
+            web: path("KURA_WEB", "dist"),
             max_bytes: mb * 1024 * 1024,
-            github: secret("LUMA_GITHUB_ID")?.zip(secret("LUMA_GITHUB_SECRET")?),
-            setup: secret("LUMA_SETUP_TOKEN")?,
+            github: secret("KURA_GITHUB_ID")?.zip(secret("KURA_GITHUB_SECRET")?),
+            setup: secret("KURA_SETUP_TOKEN")?,
             exiftool: path("EXIFTOOL_PATH", "exiftool"),
         })
     }
@@ -70,7 +70,7 @@ impl Config {
         ensure!(
             matches!(origin.scheme(), "http" | "https")
                 && origin.origin().ascii_serialization() == self.origin.trim_end_matches('/'),
-            "Use an HTTP(S) origin without a path for LUMA_ORIGIN"
+            "Use an HTTP(S) origin without a path for KURA_ORIGIN"
         );
         self.origin = origin.origin().ascii_serialization();
         let existing = self.data.exists();
@@ -80,7 +80,7 @@ impl Config {
         self.photos = self.photos.canonicalize()?;
         ensure!(
             !self.photos.starts_with(&self.data) && !self.data.starts_with(&self.photos),
-            "Use separate LUMA_DATA and LUMA_PHOTOS directories"
+            "Use separate KURA_DATA and KURA_PHOTOS directories"
         );
         #[cfg(unix)]
         {
@@ -91,7 +91,7 @@ impl Config {
         }
         let lock = fs::File::create(self.data.join("server.lock"))?;
         lock.try_lock()
-            .context("Another Luma process uses this data directory")?;
+            .context("Another Kura process uses this data directory")?;
         for dir in ["cache", "staging"] {
             fs::create_dir_all(self.data.join(dir))?;
         }
@@ -101,7 +101,7 @@ impl Config {
 
 pub async fn database(root: &Path) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::new()
-        .filename(root.join("luma.db"))
+        .filename(root.join("kura.db"))
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal)
@@ -166,8 +166,8 @@ pub struct Site {
 impl Default for Site {
     fn default() -> Self {
         Self {
-            title: "Luma".into(),
-            author: "Luma".into(),
+            title: "Kura".into(),
+            author: "Kura".into(),
             description: String::new(),
             accent_color: "#86c9ae".into(),
             avatar: String::new(),

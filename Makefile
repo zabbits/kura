@@ -1,20 +1,26 @@
 SHELL := /bin/sh
-PNPM ?= pnpm
+PNPM ?= $(if $(shell command -v pnpm),pnpm,npx --yes pnpm@12.3.2)
 CARGO ?= cargo
-EXIFTOOL_PATH ?= $(or $(shell command -v exiftool),$(abspath $(firstword $(wildcard ../node_modules/.pnpm/exiftool-vendored.pl*/node_modules/exiftool-vendored.pl/bin/exiftool))),exiftool)
+AFILMORY = .cache/afilmory/$(shell node -p "require('./gallery/upstream.json').revision")
+EXIFTOOL_PATH ?= $(or $(shell command -v exiftool),$(abspath $(firstword $(wildcard $(AFILMORY)/node_modules/.pnpm/exiftool-vendored.pl*/node_modules/exiftool-vendored.pl/bin/exiftool))),exiftool)
 export EXIFTOOL_PATH
 
-.PHONY: all install web gallery dashboard server run serve check test browser
+.PHONY: all install web gallery gallery-update dashboard server run serve check test browser test-s3
 all: web server
 
 install:
-	cd .. && $(PNPM) install --ignore-scripts --frozen-lockfile --filter '@afilmory/web...' --filter '@afilmory/monorepo...'
+	node gallery/fetch.mjs
+	cd $(AFILMORY) && $(PNPM) install --ignore-scripts --frozen-lockfile --filter '@afilmory/web...' --filter '@afilmory/monorepo...'
 	cd dashboard && $(PNPM) install --ignore-scripts --frozen-lockfile
 
 web: gallery dashboard
 
 gallery:
-	cd .. && node luma/scripts/gallery.mjs
+	node gallery/build.mjs
+
+gallery-update:
+	node gallery/fetch.mjs --update "$(REV)"
+	$(MAKE) install
 
 dashboard:
 	cd dashboard && $(PNPM) build
@@ -25,10 +31,13 @@ server:
 run: all
 
 run serve:
-	./target/release/luma
+	./target/release/kura
 
 test:
 	$(CARGO) test --locked
+
+test-s3:
+	$(CARGO) test --locked --test server s3_library -- --ignored
 
 browser: web
 	$(CARGO) build --locked
@@ -37,4 +46,4 @@ browser: web
 check: web test
 	$(CARGO) fmt --check
 	$(CARGO) clippy --all-targets --locked -- -D warnings
-	cd .. && $(PNPM) exec eslint --max-warnings=0 luma/dashboard/src luma/dashboard/tests luma/dashboard/vite.config.ts luma/scripts
+	$(AFILMORY)/node_modules/.bin/eslint --config $(AFILMORY)/eslint.config.mjs --max-warnings=0 dashboard/src dashboard/tests dashboard/vite.config.ts gallery

@@ -1,21 +1,21 @@
 use anyhow::Context;
-use luma::config::Config;
+use kura::config::Config;
 use std::{net::SocketAddr, time::Duration};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "luma=info".into()))
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "kura=info".into()))
         .init();
     let cfg = Config::from_env()?;
     let address = cfg.bind;
     let origin = cfg.origin.clone();
-    let server = luma::build(cfg).await?;
+    let server = kura::build(cfg).await?;
     let listener = tokio::net::TcpListener::bind(address)
         .await
-        .context("Listening on LUMA_BIND")?;
-    tracing::info!("Luma listening on {address}. Gallery {origin}/ · Admin {origin}/platform/");
+        .context("Listening on KURA_BIND")?;
+    tracing::info!("Kura listening on {address}. Gallery {origin}/ · Admin {origin}/platform/");
     let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
     let serve = axum::serve(
         listener,

@@ -28,8 +28,8 @@ use crate::{
 };
 
 const SESSION_AGE: i64 = 30 * 24 * 3600;
-const SESSION: &str = "luma_session";
-const OAUTH: &str = "luma_oauth";
+const SESSION: &str = "kura_session";
+const OAUTH: &str = "kura_oauth";
 
 fn hash(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
@@ -55,7 +55,7 @@ pub async fn setup_secret(cfg: &mut Config, db: &SqlitePool) -> anyhow::Result<(
         Some(value) => value,
         None => {
             let file = cfg.data.join("setup-token");
-            tracing::info!(path=?file, "Open /platform/ and use the one-time token in this file to set up Luma");
+            tracing::info!(path=?file, "Open /platform/ and use the one-time token in this file to set up Kura");
             if file.exists() {
                 fs::read_to_string(file)?.trim().to_owned()
             } else {
@@ -74,7 +74,7 @@ pub async fn setup_secret(cfg: &mut Config, db: &SqlitePool) -> anyhow::Result<(
     };
     anyhow::ensure!(
         raw.len() >= 16,
-        "Use at least 16 characters for LUMA_SETUP_TOKEN"
+        "Use at least 16 characters for KURA_SETUP_TOKEN"
     );
     cfg.setup = Some(hash(&raw));
     Ok(())
@@ -437,7 +437,7 @@ struct Profile {
 async fn github(app: &App, code: String) -> reqwest::Result<Profile> {
     let (client, secret) = app.cfg.github.as_ref().unwrap();
     let http = reqwest::Client::builder()
-        .user_agent("Luma")
+        .user_agent("Kura")
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;

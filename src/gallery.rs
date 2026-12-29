@@ -54,7 +54,7 @@ async fn gallery(
     headers: HeaderMap,
 ) -> Result<Response> {
     static SLOTS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"/\*LUMA_CONFIG\*/|/\*LUMA_MANIFEST\*/|LUMA_PAGE_TITLE|LUMA_SITE_TITLE|LUMA_DESCRIPTION|</head>").unwrap()
+        Regex::new(r"/\*KURA_CONFIG\*/|/\*KURA_MANIFEST\*/|KURA_PAGE_TITLE|KURA_SITE_TITLE|KURA_DESCRIPTION|</head>").unwrap()
     });
     let snap = app.snapshot.load_full();
     let site = &snap.site;
@@ -99,11 +99,11 @@ async fn gallery(
     };
     let html = SLOTS
         .replace_all(&app.template, |caps: &Captures| match &caps[0] {
-            "/*LUMA_CONFIG*/" => config.as_str(),
-            "/*LUMA_MANIFEST*/" => manifest.as_ref(),
-            "LUMA_PAGE_TITLE" => &title,
-            "LUMA_SITE_TITLE" => &name,
-            "LUMA_DESCRIPTION" => &description,
+            "/*KURA_CONFIG*/" => config.as_str(),
+            "/*KURA_MANIFEST*/" => manifest.as_ref(),
+            "KURA_PAGE_TITLE" => &title,
+            "KURA_SITE_TITLE" => &name,
+            "KURA_DESCRIPTION" => &description,
             _ => &head,
         })
         .into_owned();

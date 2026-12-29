@@ -76,9 +76,9 @@ pub async fn build(mut cfg: Config) -> anyhow::Result<Server> {
         .await
         .context("Build the gallery first with make web")?;
     ensure!(
-        template.contains("window.__MANIFEST__=/*LUMA_MANIFEST*/")
-            && template.contains("/*LUMA_CONFIG*/"),
-        "Incorrect Luma gallery template"
+        template.contains("window.__MANIFEST__=/*KURA_MANIFEST*/")
+            && template.contains("/*KURA_CONFIG*/"),
+        "Incorrect Kura gallery template"
     );
     processor::check_tools(&cfg).await?;
     let db = config::database(&cfg.data).await?;

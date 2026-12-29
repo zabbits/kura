@@ -2,6 +2,10 @@
 /dist/
 /data/
 /photos/
+/.cache/
+node_modules/
+*.tsbuildinfo
 .env
+.env.*
+!.env.example
 *.db*
-/.gallery-*/

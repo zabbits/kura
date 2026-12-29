@@ -10,7 +10,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
-use luma::config::Config;
+use kura::config::Config;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -18,9 +18,9 @@ use tower::ServiceExt;
 const TOKEN: &str = "one-time-token-for-tests";
 const ORIGIN: &str = "http://localhost:8080";
 const STUDIO: &str = "/api/admin/";
-const TEMPLATE: &str = r#"<!doctype html><head><title>LUMA_PAGE_TITLE</title>
-<script>/*LUMA_CONFIG*/</script><script>window.__MANIFEST__=/*LUMA_MANIFEST*/;</script></head>
-<body>LUMA_SITE_TITLE LUMA_DESCRIPTION</body>"#;
+const TEMPLATE: &str = r#"<!doctype html><head><title>KURA_PAGE_TITLE</title>
+<script>/*KURA_CONFIG*/</script><script>window.__MANIFEST__=/*KURA_MANIFEST*/;</script></head>
+<body>KURA_SITE_TITLE KURA_DESCRIPTION</body>"#;
 
 fn config(root: &Path) -> Config {
     let web = root.join("dist");
@@ -50,7 +50,7 @@ fn exiftool() -> PathBuf {
 struct Site {
     root: TempDir,
     router: Router,
-    _service: luma::Server,
+    _service: kura::Server,
     cookie: String,
 }
 
@@ -64,7 +64,7 @@ impl Site {
         Self::with_config(root, cfg).await
     }
     async fn with_config(root: TempDir, cfg: Config) -> Self {
-        let service = luma::build(cfg).await.unwrap();
+        let service = kura::build(cfg).await.unwrap();
         Self {
             root,
             router: service.router.clone(),
@@ -354,7 +354,7 @@ async fn gallery_sign_in_uses_the_configured_origin() {
     assert_eq!(params["redirect_uri"], format!("{ORIGIN}{callback}"));
     let state = &params["state"];
     let cookie = headers[header::SET_COOKIE].to_str().unwrap();
-    assert!(cookie.starts_with(&format!("luma_oauth={state};")));
+    assert!(cookie.starts_with(&format!("kura_oauth={state};")));
     assert!(cookie.contains("HttpOnly"));
     assert!(!url.as_str().contains("test-secret"));
     // Without the browser that initiated the flow, do not attempt a token exchange.
@@ -682,7 +682,7 @@ async fn interrupted_job_survives_restart() {
     let bytes = image_bytes(site.root.path(), false);
     let file = site.root.path().join("photos/after-restart.jpg");
     fs::write(file, &bytes).unwrap();
-    let db = luma::config::database(&site.root.path().join("data"))
+    let db = kura::config::database(&site.root.path().join("data"))
         .await
         .unwrap();
     let source = site.upload("", &[("first.jpg", &bytes)], 202).await;
@@ -733,14 +733,14 @@ async fn companion_video_uses_byte_ranges() {
 }
 
 #[tokio::test]
-#[ignore = "Needs a disposable local S3 emulator on LUMA_TEST_S3_ENDPOINT"]
+#[ignore = "Needs a disposable local S3 emulator on KURA_TEST_S3_ENDPOINT"]
 async fn s3_library() {
-    let endpoint = std::env::var("LUMA_TEST_S3_ENDPOINT").expect("set LUMA_TEST_S3_ENDPOINT");
+    let endpoint = std::env::var("KURA_TEST_S3_ENDPOINT").expect("set KURA_TEST_S3_ENDPOINT");
     let url = url::Url::parse(&endpoint).unwrap();
     assert!(matches!(url.host_str(), Some("127.0.0.1" | "localhost")));
     let mut site = Site::new().await;
     site.sign_in(true).await;
-    let cfg = json!({"driver":"s3","bucket":"luma-test","region":"us-east-1","prefix":uuid::Uuid::new_v4().simple().to_string(),
+    let cfg = json!({"driver":"s3","bucket":"kura-test","region":"us-east-1","prefix":uuid::Uuid::new_v4().simple().to_string(),
         "endpoint":endpoint,"accessKey":"local","secretKey":"local-test-secret"});
     site.data("POST", "/api/admin/storage/test", cfg.clone(), 204)
         .await;

@@ -281,7 +281,7 @@ export function Library({ status, summary, tag, clearTag, ask, upload, sync }: P
   const [editor, setEditor] = useState('')
   const [batch, setBatch] = useState(false)
   const [picked, setPicked] = useState<Set<string>>(() => new Set())
-  const [size, setSize] = useState(() => Number(localStorage.getItem('luma.size')) || 202)
+  const [size, setSize] = useState(() => Number(localStorage.getItem('kura.size')) || 202)
   const anchorRef = useRef(-1)
   const contentRef = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
@@ -531,7 +531,7 @@ export function Library({ status, summary, tag, clearTag, ask, upload, sync }: P
               value={size}
               onChange={(e) => {
                 setSize(+e.target.value)
-                localStorage.setItem('luma.size', e.target.value)
+                localStorage.setItem('kura.size', e.target.value)
               }}
             />
             <SymbolIcon name="grid" size={18} />

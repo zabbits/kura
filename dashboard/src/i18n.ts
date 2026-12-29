@@ -2,7 +2,7 @@ import en from './en.json'
 import zh from './zh-CN.json'
 
 export type Message = keyof typeof en
-export const locale = localStorage.getItem('luma.locale') || (navigator.language.startsWith('zh') ? 'zh-CN' : 'en')
+export const locale = localStorage.getItem('kura.locale') || (navigator.language.startsWith('zh') ? 'zh-CN' : 'en')
 const messages: typeof en = locale === 'zh-CN' ? zh : en
 document.documentElement.lang = locale
 
@@ -15,7 +15,7 @@ export function errorText(code: string) {
   return t(Object.hasOwn(messages, key) ? (key as Message) : 'error.internal')
 }
 export function switchLocale() {
-  localStorage.setItem('luma.locale', locale === 'zh-CN' ? 'en' : 'zh-CN')
+  localStorage.setItem('kura.locale', locale === 'zh-CN' ? 'en' : 'zh-CN')
   window.location.reload()
 }
 export function bytes(value: number) {

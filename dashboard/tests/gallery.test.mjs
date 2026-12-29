@@ -21,15 +21,15 @@ async function launch(dir) {
   const address = `127.0.0.1:${socket.address().port}`
   await new Promise(resolve => socket.close(resolve))
   const origin = `http://${address}`
-  const processEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('LUMA_')))
-  const server = spawn(join(root, 'target/debug/luma'), [], {
+  const processEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('KURA_')))
+  const server = spawn(join(root, 'target/debug/kura'), [], {
     cwd: root,
     env: {
       ...processEnv,
-      LUMA_DATA: join(dir, 'data'),
-      LUMA_PHOTOS: join(dir, 'photos'),
-      LUMA_BIND: address,
-      LUMA_ORIGIN: origin,
+      KURA_DATA: join(dir, 'data'),
+      KURA_PHOTOS: join(dir, 'photos'),
+      KURA_BIND: address,
+      KURA_ORIGIN: origin,
     },
     stdio: ['ignore', 'inherit', 'inherit'],
   })
@@ -46,11 +46,11 @@ async function launch(dir) {
     await delay(100)
   }
   await stop()
-  throw new Error('Luma did not start')
+  throw new Error('Kura did not start')
 }
 
 it('publish, view, unpublish and restore without rebuilding the gallery', { timeout: 90000 }, async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'luma-browser-'))
+  const dir = await mkdtemp(join(tmpdir(), 'kura-browser-'))
   const { origin, stop } = await launch(dir)
   let browser
   t.after(async () => {
@@ -76,6 +76,9 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
   }
   const page = await open()
   await page.goto(`${origin}/platform/`)
+  assert.equal(await page.title(), 'Kura')
+  assert.equal(await page.locator('input[name=title]').inputValue(), 'Kura')
+  assert.equal((await page.request.get(`${origin}/platform/kura.svg`)).headers()['content-type'], 'image/svg+xml')
   const token = (await readFile(join(dir, 'data/setup-token'), 'utf8')).trim()
   await page.locator('input[name=token]').fill(token)
   await page.locator('input[name=title]').fill('Morning light')
@@ -84,7 +87,7 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
   await page.getByRole('button', { name: 'Create gallery' }).click()
   await page.locator('.nav-link').filter({ hasText: 'Settings' }).click()
   await page.locator('.advanced summary').click()
-  await page.getByLabel('ICP registration number').fill('Luma ICP 123')
+  await page.getByLabel('ICP registration number').fill('Kura ICP 123')
   await page.getByLabel('Region label placement').selectOption('floating')
   const saved = page.waitForResponse(
     response =>
@@ -113,13 +116,15 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
   const visitor = await open()
   await visitor.goto(`${origin}/`, { waitUntil: 'domcontentloaded' })
   const manifest = await visitor.evaluate(() => window.__MANIFEST__)
+  const upstream = JSON.parse(await readFile(join(root, 'gallery/upstream.json'), 'utf8'))
+  assert.equal(manifest.version, upstream.manifestVersion)
   assert.equal(manifest.data.length, 1)
   const photo = manifest.data[0]
   assert.equal(photo.title, title)
   assert.deepEqual(photo.tags.sort(), ['Ocean', 'Film', '沿海', '冬'].sort())
   await visitor.waitForFunction(() => Array.from(document.images).some(img => img.naturalWidth === 300))
   assert.equal(await visitor.evaluate(() => window.__SITE_CONFIG__.viewer.regions.labelPlacement), 'floating')
-  await visitor.getByText('Luma ICP 123').waitFor()
+  await visitor.getByText('Kura ICP 123').waitFor()
   const loaded = visitor.waitForResponse(response => response.url() === origin + photo.originalUrl && response.ok())
   await visitor.goto(`${origin}/photos/${photo.id}`, { waitUntil: 'domcontentloaded' })
   await (await loaded).finished()

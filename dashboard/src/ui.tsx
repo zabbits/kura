@@ -8,13 +8,13 @@ import { report, useNote } from './api'
 import { switchLocale, t } from './i18n'
 import type { IconName } from './icons'
 
-declare const __LUMA_ICONS__: Record<IconName, IconifyIcon>
+declare const __KURA_ICONS__: Record<IconName, IconifyIcon>
 
 export function SymbolIcon({ name, size = 18 }: { name: IconName, size?: number }) {
   return (
     <Icon
       aria-hidden
-      icon={__LUMA_ICONS__[name]}
+      icon={__KURA_ICONS__[name]}
       width={size}
       height={size}
       className={name === 'loading' ? 'spin' : ''}
@@ -23,8 +23,8 @@ export function SymbolIcon({ name, size = 18 }: { name: IconName, size?: number 
 }
 export const Brand = () => (
   <div className="brand">
-    <img alt="" src="/platform/luma.svg" width="30" height="30" />
-    Luma
+    <img alt="" src="/platform/kura.svg" width="30" height="30" />
+    Kura
   </div>
 )
 export const Language = () => (
