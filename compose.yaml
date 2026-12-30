@@ -1,19 +1,15 @@
 name: kura
 services:
   kura:
-    build:
-      context: .
-      args: &paths
-        KURA_DATA: ${KURA_DATA:-/data}
-        KURA_PHOTOS: ${KURA_PHOTOS:-/photos}
-        KURA_WEB: ${KURA_WEB:-/app/dist}
-    image: kura:local
+    image: ghcr.io/zabbits/kura:latest
     restart: unless-stopped
     init: true
     ports:
       - "127.0.0.1:8080:8080"
     environment:
-      <<: *paths
+      KURA_DATA: ${KURA_DATA:-/data}
+      KURA_PHOTOS: ${KURA_PHOTOS:-/photos}
+      KURA_WEB: ${KURA_WEB:-/app/dist}
       KURA_BIND: ${KURA_BIND:-0.0.0.0:8080}
       KURA_ORIGIN: ${KURA_ORIGIN:-http://localhost:8080}
       KURA_UPLOAD_MB: ${KURA_UPLOAD_MB:-128}

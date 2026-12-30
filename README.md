@@ -2,24 +2,18 @@
 
 Kura 是基于 [Afilmory](https://github.com/Afilmory/Afilmory) 的自托管摄影画廊。
 
-## Docker 部署
+## Docker
 
-```sh
-docker compose up -d --build
-```
+| 方式 | 启动命令 | 管理后台 |
+| --- | --- | --- |
+| [部署](compose.yaml) | `docker compose up -d` | [localhost:8080](http://localhost:8080/platform/) |
+| [源码开发](compose.dev.yaml) | `docker compose -f compose.dev.yaml up -d` | [localhost:8081](http://localhost:8081/platform/) |
 
-未设置 `KURA_SETUP_TOKEN` 时，首次启动后读取自动生成的初始化令牌。
+未设置 `KURA_SETUP_TOKEN` 时，首次启动后读取初始化令牌。开发时在 `compose` 后加 `-f compose.dev.yaml`。
 
 ```sh
 docker compose exec kura sh -c 'cat "$KURA_DATA/setup-token"'
 ```
-
-端口映射、卷挂载和镜像名在 [`compose.yaml`](compose.yaml) 中设置。
-默认仅监听宿主机的 `127.0.0.1:8080`。
-挂载宿主机照片目录时，需允许 UID 10001 读写。
-使用预构建镜像时，将 `image` 改为镜像地址，运行 `docker compose up -d --no-build --pull always`。
-
-**从旧版升级**时，请先把 `.env` 中自定义的端口映射、镜像名和宿主机照片目录迁移到 `compose.yaml`。
 
 ## 本地启动
 
@@ -29,22 +23,22 @@ docker compose exec kura sh -c 'cat "$KURA_DATA/setup-token"'
 ./build.sh && ./run.sh
 ```
 
-使用默认配置时，首次启动后另开终端运行 `cat data/setup-token` 获取初始化令牌。
+首次启动后，另开终端运行 `cat data/setup-token` 获取[管理后台](http://localhost:8080/platform/)的初始化令牌。
 再次启动只需运行 `./run.sh`。
 
 ## 首次使用
 
-打开[管理后台](http://localhost:8080/platform/)，输入初始化令牌创建站主账号，上传照片后即可[查看画廊](http://localhost:8080/)。
+在管理后台输入初始化令牌创建站主账号，上传照片后即可在首页查看画廊。
 
 ## 运行配置
 
-- 使用 **Docker Compose** 时，将 [`.env.example`](.env.example) 复制为 `.env`，编辑后运行 `docker compose up -d`。
+- 使用 **Docker Compose** 时，可将 [`.env.example`](.env.example) 复制为 `.env`，编辑后重新运行启动命令。
 - **本地启动**不会自动读取 `.env`，请先用 `export` 设置环境变量，再运行 `./run.sh`。
 
 | 环境变量 | 本地默认值 | 容器内默认值 | 说明 |
 | --- | --- | --- | --- |
-| `KURA_ORIGIN` | `http://localhost:8080` | `http://localhost:8080` | 浏览器访问地址，含协议和非默认端口，不带路径。使用反向代理时填写对外地址。 |
-| `KURA_BIND` | `127.0.0.1:8080` | `0.0.0.0:8080` | 服务监听地址。修改容器内端口时，需同步修改 `compose.yaml` 中 `ports` 的目标端口。 |
+| `KURA_ORIGIN` | `http://localhost:8080` | `http://localhost:8080`（开发用 `8081`） | 浏览器访问地址，含协议和非默认端口，不带路径。使用反向代理时填写对外地址。 |
+| `KURA_BIND` | `127.0.0.1:8080` | `0.0.0.0:8080` | 服务监听地址。修改容器内端口时，需同步修改对应 Compose 文件中 `ports` 的目标端口。 |
 | `KURA_UPLOAD_MB` | `128` | `128` | 上传和同步时的单文件大小上限，范围为 1–2048 MiB。 |
 | `KURA_DATA` | `data` | `/data` | 存放 SQLite 数据库、缓存、暂存文件和初始化令牌。 |
 | `KURA_PHOTOS` | `photos` | `/photos` | 本地照片根目录，与 `KURA_DATA` 不能相同或相互包含。 |
@@ -61,9 +55,7 @@ docker compose exec kura sh -c 'cat "$KURA_DATA/setup-token"'
 | `EXIFTOOL_PATH` | `exiftool` | `exiftool` | ExifTool 可执行文件路径。`run.sh` 在系统中找不到 ExifTool 时使用画廊自带的版本。 |
 | `RUST_LOG` | `kura=info` | `kura=info` | 日志过滤规则。 |
 
-在容器中，`KURA_DATA`、`KURA_PHOTOS` 和 `KURA_WEB` 需填写绝对路径。
-修改这些路径后，运行 `docker compose up -d --build` 重建镜像。
-使用预构建镜像时，数据和照片目录需允许 UID 10001 写入，前端文件需位于 `KURA_WEB` 下。
+容器内使用绝对路径。数据和照片目录需允许 UID 10001 写入，前端文件需位于 `KURA_WEB` 下。
 
 初始化令牌、密码登录开关、OIDC 和 GitHub 配置均支持从文件读取。
 在变量名后加上 `_FILE` 并指定路径，例如 `KURA_OIDC_CLIENT_SECRET_FILE=/run/secrets/oidc`。
