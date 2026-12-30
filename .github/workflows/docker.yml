@@ -2,16 +2,14 @@ name: Publish Docker image
 
 on:
   push:
-    branches: [main]
     tags: ['[0-9]+.[0-9]+.[0-9]+*']
   workflow_dispatch:
 
-concurrency:
-  group: docker-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+concurrency: docker-${{ github.ref }}
 
 jobs:
   publish:
+    if: ${{ !github.event.deleted }}
     # Build on native runners and publish the combined image index.
     uses: docker/github-builder/.github/workflows/build.yml@d05aa2abdc70e01efba93e917b2f135d31e5151e # v1.22.0
     permissions:
@@ -26,9 +24,8 @@ jobs:
       cache-mode: max
       set-meta-labels: true
       meta-images: ghcr.io/${{ github.repository }}
-      meta-flavor: latest=false
+      meta-flavor: latest=auto
       meta-tags: |
-        type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
         type=semver,pattern={{version}}
         type=sha,format=long
     secrets:
