@@ -4,8 +4,6 @@ Kura 是基于 [Afilmory](https://github.com/Afilmory/Afilmory) 的自托管摄�
 
 ## Docker 部署
 
-在仓库根目录运行以下命令：
-
 ```sh
 docker compose up -d --build
 docker compose exec kura cat /data/setup-token
@@ -13,25 +11,14 @@ docker compose exec kura cat /data/setup-token
 
 ## 本地启动
 
-构建需要 Rust 1.95+、C 编译器、Node.js 26（含 npm）和 tar。读取照片元数据需要 ExifTool。未安装系统版时，以下命令会使用画廊依赖中的版本，需要 Perl。
-
-在仓库根目录构建画廊和管理后台，然后启动服务。
+需要 sh、Rust 1.95+、C 编译器、Node.js 26（含 npm）、tar 和 ExifTool（或 Perl）。
 
 ```sh
-afilmory=$(node gallery/fetch.mjs)
-npx --yes pnpm@12.3.2 --dir "$afilmory" install --ignore-scripts --frozen-lockfile \
-  --filter '@afilmory/web...' --filter '@afilmory/monorepo...'
-node gallery/build.mjs
-npx --yes pnpm@12.3.2 --dir dashboard install --ignore-scripts --frozen-lockfile
-npx --yes pnpm@12.3.2 --dir dashboard build
-
-if [ -z "${EXIFTOOL_PATH:-}" ] && ! command -v exiftool >/dev/null; then
-  export EXIFTOOL_PATH="$afilmory/node_modules/.pnpm/node_modules/exiftool-vendored.pl/bin/exiftool"
-fi
-cargo run --release --locked
+./build.sh && ./run.sh
 ```
 
-首次启动后，另开终端运行 `cat data/setup-token` 获取初始化令牌。下次可直接运行 `./target/release/kura`。若使用画廊自带的 ExifTool，请在新终端中重新设置 `EXIFTOOL_PATH`。
+首次启动后，另开终端运行 `cat data/setup-token` 获取初始化令牌。
+再次启动只需运行 `./run.sh`。
 
 ## 首次使用
 
@@ -42,7 +29,7 @@ cargo run --release --locked
 在本机访问时可直接使用默认配置。如需修改，按启动方式设置环境变量。
 
 - 使用 **Docker Compose** 时，在仓库根目录将 [`.env.example`](.env.example) 复制为 `.env`，编辑后运行 `docker compose up -d`。
-- **本地启动**时，先用 `export` 设置环境变量，再运行 `./target/release/kura`。Kura 不会自动读取 `.env`。
+- **本地启动**不会自动读取 `.env`，请先用 `export` 设置环境变量，再运行 `./run.sh`。
 
 ### 站点与登录
 
@@ -88,7 +75,7 @@ cargo run --release --locked
 | `KURA_PHOTOS` | `photos` | `/photos` | 本地照片根目录，与 `KURA_DATA` 不能相同或相互包含。 |
 | `KURA_WEB` | `dist` | `/app/dist` | 画廊和管理后台的静态文件目录。 |
 | `KURA_SETUP_TOKEN` | 自动生成 | 自动生成 | 自定义初始化令牌，至少 16 字节。自动生成的令牌保存在 `KURA_DATA` 下的 `setup-token` 文件中。 |
-| `EXIFTOOL_PATH` | `exiftool` | `exiftool` | ExifTool 可执行文件路径，默认在 `PATH` 中查找。 |
+| `EXIFTOOL_PATH` | `exiftool` | `exiftool` | ExifTool 可执行文件路径。`run.sh` 在系统中找不到 ExifTool 时使用画廊自带的版本。 |
 | `RUST_LOG` | `kura=info` | `kura=info` | 日志过滤规则。 |
 
 初始化令牌、密码登录开关、OIDC 和 GitHub 配置均支持从文件读取。在变量名后加上 `_FILE` 并指定路径，例如 `KURA_OIDC_CLIENT_SECRET_FILE=/run/secrets/oidc`。同时设置两种形式时，文件内容优先。使用容器时需挂载文件并传入容器内路径。

@@ -6,12 +6,8 @@ Kura 在构建时获取 Afilmory，在运行时由 Rust 提供 HTML 和媒体。
 
 ## 构建
 
-```sh
-afilmory=$(node gallery/fetch.mjs)
-npx --yes pnpm@12.3.2 --dir "$afilmory" install --ignore-scripts --frozen-lockfile \
-  --filter '@afilmory/web...' --filter '@afilmory/monorepo...'
-node gallery/build.mjs
-```
+运行 [`./build.sh`](../build.sh) 构建整个项目。
+之后可用 `node gallery/build.mjs` 单独重建画廊。
 
 1. [下载脚本](fetch.mjs) 按[版本文件](upstream.json) 中的完整提交号下载 GitHub 归档。
    它先检查 SHA-256，再提取构建所需文件，并检查上游 Manifest 版本。
@@ -46,13 +42,14 @@ git diff -- gallery/upstream.json
 
 ## 验证
 
-按[本地启动说明](../README.md#本地启动)重新构建两套前端并准备 ExifTool，测试时无需手动启动服务。
+运行 `./build.sh` 后执行以下命令，测试时无需手动启动服务。
 
 ```sh
+afilmory=$(node gallery/fetch.mjs)
+export PATH="$PATH:$afilmory/node_modules/.pnpm/node_modules/exiftool-vendored.pl/bin"
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-afilmory=$(node gallery/fetch.mjs)
 "$afilmory/node_modules/.bin/eslint" --config "$afilmory/eslint.config.mjs" \
   --max-warnings=0 dashboard/src dashboard/tests dashboard/vite.config.ts gallery
 cargo build --locked
