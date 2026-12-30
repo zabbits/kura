@@ -33,17 +33,20 @@ RUN --mount=type=bind,source=src,target=/src/src \
 FROM debian:trixie-slim AS runtime
 RUN apt-get -o Acquire::Retries=4 update && apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
       ca-certificates curl libimage-exiftool-perl \
-    && rm -r /var/lib/apt/lists/* \
-    && install -d -m 0700 -o 10001 -g 10001 /data /photos
+    && rm -r /var/lib/apt/lists/*
 
 FROM runtime
 WORKDIR /app
 COPY LICENSE THIRD_PARTY_NOTICES ./
 COPY --from=server /usr/local/bin/kura /usr/local/bin/kura
-COPY --from=web /src/dist/gallery/ /app/dist/gallery/
-COPY --from=dashboard /src/dist/dashboard/ /app/dist/dashboard/
-ENV KURA_BIND=0.0.0.0:8080 KURA_DATA=/data KURA_PHOTOS=/photos KURA_WEB=/app/dist
+ARG KURA_WEB=/app/dist
+COPY --from=web /src/dist/gallery/ ${KURA_WEB}/gallery/
+COPY --from=dashboard /src/dist/dashboard/ ${KURA_WEB}/dashboard/
+ARG KURA_DATA=/data
+ARG KURA_PHOTOS=/photos
+RUN install -d -m 0700 -o 10001 -g 10001 -- "$KURA_DATA" "$KURA_PHOTOS"
+ENV KURA_BIND=0.0.0.0:8080 KURA_DATA=${KURA_DATA} KURA_PHOTOS=${KURA_PHOTOS} KURA_WEB=${KURA_WEB}
 USER 10001:10001
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=4s --start-period=15s --retries=3 CMD ["curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+HEALTHCHECK --interval=30s --timeout=4s --start-period=15s --retries=3 CMD curl -fsS --noproxy '*' "http://${KURA_BIND}/healthz"
 ENTRYPOINT ["/usr/local/bin/kura"]

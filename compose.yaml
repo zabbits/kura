@@ -1,15 +1,23 @@
 name: kura
 services:
   kura:
-    build: .
-    image: ${KURA_IMAGE:-kura:local}
+    build:
+      context: .
+      args: &paths
+        KURA_DATA: ${KURA_DATA:-/data}
+        KURA_PHOTOS: ${KURA_PHOTOS:-/photos}
+        KURA_WEB: ${KURA_WEB:-/app/dist}
+    image: kura:local
     restart: unless-stopped
     init: true
     ports:
-      - "${KURA_LISTEN:-127.0.0.1}:${KURA_PORT:-8080}:8080"
+      - "127.0.0.1:8080:8080"
     environment:
+      <<: *paths
+      KURA_BIND: ${KURA_BIND:-0.0.0.0:8080}
       KURA_ORIGIN: ${KURA_ORIGIN:-http://localhost:8080}
       KURA_UPLOAD_MB: ${KURA_UPLOAD_MB:-128}
+      KURA_SETUP_TOKEN: ${KURA_SETUP_TOKEN:-}
       KURA_OIDC_NAME: ${KURA_OIDC_NAME:-}
       KURA_OIDC_ISSUER: ${KURA_OIDC_ISSUER:-}
       KURA_OIDC_CLIENT_ID: ${KURA_OIDC_CLIENT_ID:-}
@@ -18,9 +26,11 @@ services:
       KURA_PASSWORD_LOGIN: ${KURA_PASSWORD_LOGIN:-}
       KURA_GITHUB_ID: ${KURA_GITHUB_ID:-}
       KURA_GITHUB_SECRET: ${KURA_GITHUB_SECRET:-}
+      EXIFTOOL_PATH: ${EXIFTOOL_PATH:-exiftool}
+      RUST_LOG: ${RUST_LOG:-kura=info}
     volumes:
-      - data:/data
-      - ${KURA_LOCAL_VOLUME:-library}:/photos
+      - data:${KURA_DATA:-/data}
+      - library:${KURA_PHOTOS:-/photos}
     security_opt:
       - no-new-privileges:true
     cap_drop:
