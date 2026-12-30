@@ -12,8 +12,8 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
-use chrono::Utc;
 use futures_util::future::BoxFuture;
+use jiff::Timestamp;
 use openidconnect::{
     AccessTokenHash, AsyncHttpClient, AuthType, AuthorizationCode, ClientId, ClientSecret,
     CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl,
@@ -234,7 +234,7 @@ impl Provider {
         if claims
             .authorized_party()
             .is_some_and(|azp| azp != &self.client_id)
-            || claims.issue_time().timestamp() > Utc::now().timestamp() + 60
+            || claims.issue_time().timestamp() > Timestamp::now().as_second() + 60
         {
             return Err(FAILED);
         }

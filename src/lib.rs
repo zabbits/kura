@@ -72,10 +72,10 @@ pub async fn build(mut cfg: Config) -> anyhow::Result<Server> {
     let dashboard = cfg.web.join("dashboard");
     tokio::fs::metadata(dashboard.join("index.html"))
         .await
-        .context("Build the dashboard first with just web")?;
+        .with_context(|| format!("Cannot find the dashboard build at {}", dashboard.display()))?;
     let template = tokio::fs::read_to_string(gallery.join("index.html"))
         .await
-        .context("Build the gallery first with just web")?;
+        .with_context(|| format!("Cannot read the gallery build at {}", gallery.display()))?;
     let (before, after) = template
         .split_once("/*KURA_MANIFEST*/")
         .context("Missing gallery manifest placeholder")?;

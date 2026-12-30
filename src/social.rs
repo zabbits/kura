@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{delete, get, post},
 };
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{FromRow, QueryBuilder, Sqlite, types::Json as DbJson};
@@ -248,7 +248,7 @@ async fn create(
     }
     snap.photo(&body.photo_id)?;
     let id = id();
-    let when = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let when = format!("{:.3}", Timestamp::now());
     let inserted = sqlx::query(
         "INSERT INTO comments(id,photo_id,user_id,parent_id,content,created_at)
          SELECT ?1,?2,?3,?4,?5,?6 WHERE ?4 IS NULL OR

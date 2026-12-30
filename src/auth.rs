@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -157,7 +157,7 @@ pub async fn protect(State(app): State<App>, req: Request, next: Next) -> Result
             "/api/comments" => (2, 30),
             _ => (3, 600),
         };
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let mut rates = app.limits.0.lock().await;
         if rates.len() >= 4096 {
             rates.retain(|_, (end, _)| *end > now);

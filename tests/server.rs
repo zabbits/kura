@@ -728,7 +728,9 @@ async fn publish_and_serve_afilmory_contract() {
             .await
             .contains("og:image")
     );
-    assert!(site.page("/feed.xml").await.contains(id));
+    let feed = site.page("/feed.xml").await;
+    assert!(feed.contains(id));
+    assert!(feed.contains("<pubDate>Fri, 1 Mar 2024 22:00:00 +0000</pubDate>"));
     assert!(site.page("/sitemap.xml").await.contains(id));
     assert!(site.page("/share/iframe?tag=Color").await.contains(id));
     assert!(site.page("/map").await.contains("window.__SITE_CONFIG__"));
@@ -926,6 +928,11 @@ async fn social_contract_and_moderation() {
     assert!(!created.to_string().contains("owner@example"));
     let parent = &created["comments"][0];
     assert_eq!(parent["status"], "approved");
+    let time = parent["createdAt"].as_str().unwrap();
+    assert_eq!(
+        time,
+        format!("{:.3}", time.parse::<jiff::Timestamp>().unwrap())
+    );
     let parent = parent["id"].as_str().unwrap();
     let reply = site
         .data(

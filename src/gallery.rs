@@ -9,6 +9,7 @@ use axum::{
     routing::get,
 };
 use flate2::{Compression, write::GzEncoder};
+use jiff::{Timestamp, fmt::rfc2822, tz::TimeZone};
 use regex::{Captures, Regex};
 use serde::Deserialize;
 use serde_json::json;
@@ -195,6 +196,15 @@ async fn sitemap(State(app): State<App>) -> Response {
         .into_response()
 }
 
+fn feed_date(date: &str) -> Option<String> {
+    let time = date.parse::<Timestamp>().ok()?;
+    // Preserve the leap second recorded by the camera, as in normalize_date.
+    if date.ends_with(":60Z") {
+        return Some(time.strftime("%a, %-d %b %Y %H:%M:60 +0000").to_string());
+    }
+    rfc2822::to_string(&time.to_zoned_datetime(TimeZone::UTC)).ok()
+}
+
 async fn feed(State(app): State<App>) -> Response {
     let snap = app.snapshot.load();
     let origin = &app.cfg.origin;
@@ -205,9 +215,7 @@ async fn feed(State(app): State<App>) -> Response {
     );
     for p in snap.photos.iter().take(50) {
         let url = format!("{origin}/photos/{}", p.id);
-        let date = chrono::DateTime::parse_from_rfc3339(&p.date_taken)
-            .map(|d| d.to_rfc2822())
-            .unwrap_or_default();
+        let date = feed_date(&p.date_taken).unwrap_or_default();
         let description = format!(
             r#"<img src="{origin}{}" alt="{}"><p>{}</p>"#,
             p.thumbnail_url,
@@ -286,4 +294,21 @@ pub fn routes() -> Router<App> {
         .route("/feed.xml", get(feed))
         .route("/healthz", get(|| async { StatusCode::OK }))
         .layer(CompressionLayer::new().quality(CompressionLevel::Precise(GZIP_LEVEL as i32)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::feed_date;
+
+    #[test]
+    fn rss_dates_preserve_leap_seconds_and_accept_stored_offsets() {
+        assert_eq!(
+            feed_date("2016-12-31T23:59:60Z").as_deref(),
+            Some("Sat, 31 Dec 2016 23:59:60 +0000")
+        );
+        assert_eq!(
+            feed_date("2024-03-01T22:00:00.123456+00:00").as_deref(),
+            Some("Fri, 1 Mar 2024 22:00:00 +0000")
+        );
+    }
 }

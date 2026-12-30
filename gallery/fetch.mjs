@@ -19,7 +19,7 @@ const marker = join(destination, '.kura-sha256')
 
 async function download() {
   const url = `https://codeload.github.com/${upstream.repository}/tar.gz/${revision}`
-  process.stdout.write(`Downloading ${url}\n`)
+  process.stderr.write(`Downloading ${url}\n`)
   const response = await fetch(url, { signal: AbortSignal.timeout(120000) })
   if (!response.ok) {
     throw new Error(`Afilmory download failed (HTTP ${response.status})`)
@@ -82,9 +82,15 @@ async function download() {
   }
 }
 
-if (update || !existsSync(marker) || readFileSync(marker, 'utf8') !== upstream.sha256) {
-  download().catch((error) => {
-    console.error(error)
-    process.exitCode = 1
-  })
+async function main() {
+  if (update || !existsSync(marker) || readFileSync(marker, 'utf8') !== upstream.sha256) {
+    await download()
+  }
+  // Let callers pass the pinned workspace to pnpm, even on a cache hit.
+  process.stdout.write(`${destination}\n`)
 }
+
+main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})

@@ -3,7 +3,11 @@ mod images;
 use std::{collections::BTreeSet, path::Path, process::Output, sync::LazyLock, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{
+    civil::{Date, DateTime},
+    fmt::strtime,
+    tz::Offset,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -90,15 +94,21 @@ pub async fn check_exiftool(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn normalize_date(date: &str, offset: &str) -> Option<String> {
-    let naive = NaiveDateTime::parse_from_str(date.trim(), "%Y:%m:%d %H:%M:%S").ok()?;
-    let wall = naive.format("%Y-%m-%dT%H:%M:%S");
-    Some(
-        DateTime::parse_from_rfc3339(&format!("{wall}{offset}"))
-            .map(|t| t.with_timezone(&Utc))
-            .unwrap_or_else(|_| naive.and_utc())
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-    )
+fn normalize_date(date: &str, offset: Option<&str>) -> Option<String> {
+    let date = date.trim();
+    let local = DateTime::strptime("%Y:%m:%d %H:%M:%S", date).ok()?;
+    // EXIF offsets use ±HH:MM. Keep UTC as the fallback for missing or invalid tags.
+    let offset = offset
+        .filter(|s| s.len() == 6)
+        .and_then(|s| strtime::parse("%:z", s).ok()?.offset())
+        .filter(|o| o.seconds().abs() < 24 * 3600)
+        .unwrap_or(Offset::UTC);
+    let utc = offset.to_timestamp(local).ok()?;
+    // Jiff clamps leap seconds to 59. Whole-minute offsets preserve the seconds field.
+    if date.ends_with(":60") {
+        return Some(utc.strftime("%FT%H:%M:60Z").to_string());
+    }
+    Some(utc.to_string())
 }
 
 async fn read_exif(cfg: &Config, input: &Path) -> Result<Value> {
@@ -136,12 +146,10 @@ async fn read_exif(cfg: &Config, input: &Path) -> Result<Value> {
         ("DateTimeOriginal", "OffsetTimeOriginal"),
         ("DateTimeDigitized", "OffsetTimeDigitized"),
     ] {
-        if let Some(t) = obj.remove(key).and_then(|v| {
-            normalize_date(
-                v.as_str()?,
-                obj.get(zone).and_then(Value::as_str).unwrap_or("Z"),
-            )
-        }) {
+        if let Some(t) = obj
+            .remove(key)
+            .and_then(|v| normalize_date(v.as_str()?, obj.get(zone).and_then(Value::as_str)))
+        {
             obj.insert(key.into(), Value::String(t));
         }
     }
@@ -306,7 +314,7 @@ fn name_and_date(key: &str, exif: &Value, modified: &str) -> (String, String) {
         .map(str::to_owned)
         .or_else(|| {
             let d = DATE.find(&stem)?.as_str();
-            chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()?;
+            d.parse::<Date>().ok()?;
             Some(format!("{d}T00:00:00Z"))
         })
         .unwrap_or_else(|| modified.to_owned());
@@ -461,11 +469,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn date_and_location() {
+    fn exif_dates_apply_the_camera_offset_or_default_to_utc() {
         assert_eq!(
-            normalize_date("2025:01:01 07:00:00", "+08:00").as_deref(),
+            normalize_date("2025:01:01 07:00:00", Some("+08:00")).as_deref(),
             Some("2024-12-31T23:00:00Z")
         );
+        assert_eq!(
+            normalize_date("2024:02:29 23:45:00", Some("-03:30")).as_deref(),
+            Some("2024-03-01T03:15:00Z")
+        );
+        assert_eq!(
+            normalize_date("2017:01:01 07:59:60", Some("+08:00")).as_deref(),
+            Some("2016-12-31T23:59:60Z")
+        );
+        for offset in [None, Some("Z"), Some("bad"), Some("+24:00"), Some("+01:60")] {
+            assert_eq!(
+                normalize_date("2024:03:01 00:00:00", offset).as_deref(),
+                Some("2024-03-01T00:00:00Z"),
+                "{offset:?}"
+            );
+        }
+        assert!(normalize_date("2023:02:29 12:34:56", None).is_none());
+    }
+
+    #[test]
+    fn filename_dates_must_be_valid_before_replacing_modification_time() {
+        let modified = "2025-03-01T07:00:00.123Z";
+        let date = |name| name_and_date(name, &Value::Null, modified).1;
+        assert_eq!(date("trip-2024-02-29.jpg"), "2024-02-29T00:00:00Z");
+        assert_eq!(date("trip-2023-02-29.jpg"), modified);
+    }
+
+    #[test]
+    fn signed_coordinates() {
         assert_eq!(
             location(
                 &json!({"GPSLatitude":12,"GPSLatitudeRef":"South","GPSLongitude":-47,"GPSLongitudeRef":"West"})

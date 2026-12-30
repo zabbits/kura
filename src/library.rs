@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
+use jiff::Timestamp;
 use opendal::Metadata;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -189,7 +189,7 @@ impl<'a> Library<'a> {
         let changed = meta
             .last_modified()
             .map(|t| t.to_string())
-            .unwrap_or_else(|| Utc::now().to_rfc3339());
+            .unwrap_or_else(|| Timestamp::now().to_string());
         Ok((
             fingerprint(&meta, video.as_ref().map(|(k, m)| (*k, m))),
             changed,
@@ -322,7 +322,7 @@ impl<'a> Library<'a> {
                 file: &file,
                 key,
                 id: &id,
-                modified: &Utc::now().to_rfc3339(),
+                modified: &Timestamp::now().to_string(),
                 live_key: live,
                 cache: cache.path(),
             },
