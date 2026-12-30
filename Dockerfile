@@ -22,13 +22,12 @@ RUN pnpm build
 
 FROM rust:1.95-slim-trixie AS server
 WORKDIR /src
-RUN apt-get -o Acquire::Retries=4 update && apt-get -o Acquire::Retries=4 install -y --no-install-recommends build-essential cmake pkg-config \
-    && rm -r /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
+ARG TARGETARCH
 RUN --mount=type=bind,source=src,target=/src/src \
     --mount=type=bind,source=migrations,target=/src/migrations \
     --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,id=kura-target-${TARGETARCH},target=/src/target \
     cargo build --release --locked --bin kura && cp target/release/kura /usr/local/bin/kura
 
 FROM debian:trixie-slim AS runtime

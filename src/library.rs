@@ -83,6 +83,12 @@ pub struct Library<'a> {
     decoder: Mutex<()>,
 }
 
+pub struct Prepared {
+    photo: Photo,
+    cache: tempfile::TempDir,
+    original_stamp: Option<String>,
+}
+
 impl<'a> Library<'a> {
     pub fn new(app: &'a App, source: Arc<Source>) -> Self {
         Self {
@@ -148,7 +154,7 @@ impl<'a> Library<'a> {
         if ids.is_empty() {
             return Ok(());
         }
-        let _lock = self.app.writer.lock().await;
+        let mut writer = self.app.writer.lock().await;
         sqlx::query(
             "UPDATE photos SET status='missing'
              WHERE source=? AND status='visible' AND id IN (SELECT value FROM json_each(?))",
@@ -157,6 +163,7 @@ impl<'a> Library<'a> {
         .bind(Json(ids))
         .execute(&self.app.db)
         .await?;
+        writer.changed.extend(ids.iter().cloned());
         Ok(())
     }
 
@@ -189,13 +196,12 @@ impl<'a> Library<'a> {
         ))
     }
 
-    async fn save(
-        &self,
-        mut photo: Photo,
-        cache: tempfile::TempDir,
-        tags: &[String],
-        original_stamp: Option<&str>,
-    ) -> Result<()> {
+    pub async fn save(&self, prepared: Prepared, tags: &[String]) -> Result<()> {
+        let Prepared {
+            mut photo,
+            cache,
+            original_stamp,
+        } = prepared;
         let (fingerprint, modified) = self.metadata(&photo.s3_key, photo.live_key()).await?;
         if let Some(before) = original_stamp {
             ensure!(before == fingerprint, "Object changed during processing");
@@ -205,7 +211,7 @@ impl<'a> Library<'a> {
         }
         photo.last_modified = modified;
         let dest = self.app.cfg.data.join("cache").join(photo.revision());
-        let _lock = self.app.writer.lock().await;
+        let mut writer = self.app.writer.lock().await;
         let previous = self.existing(&photo.s3_key).await?;
         if previous.as_ref().is_some_and(|p| p.status == "removed") {
             bail!("Photo was removed");
@@ -249,13 +255,21 @@ impl<'a> Library<'a> {
             let _ = fs::remove_dir_all(dest).await;
             return Err(e.into());
         }
+        if let Some(old) = previous {
+            writer.retired.push(old.item.revision().to_owned());
+        }
+        writer.changed.insert(photo.id);
         Ok(())
     }
 
-    pub async fn import(&self, key: &str, live: Option<&str>) -> Result<()> {
+    pub async fn prepare_import(&self, key: &str, live: Option<&str>) -> Result<Prepared> {
         let (stamp, modified) = self.metadata(key, live).await?;
-        let old = self.existing(key).await?;
-        let id = old.map(|p| p.id).unwrap_or_else(id);
+        let id = sqlx::query_scalar("SELECT id FROM photos WHERE source=? AND key=?")
+            .bind(&self.source.id)
+            .bind(key)
+            .fetch_optional(&self.app.db)
+            .await?
+            .unwrap_or_else(id);
         let tmp = tempfile::tempdir_in(self.app.cfg.data.join("staging"))?;
         let file = tmp.path().join(format!("image.{}", extension(key)));
         self.source
@@ -277,10 +291,14 @@ impl<'a> Library<'a> {
             },
         )
         .await?;
-        self.save(photo, cache, &[], Some(&stamp)).await
+        Ok(Prepared {
+            photo,
+            cache,
+            original_stamp: Some(stamp),
+        })
     }
 
-    pub async fn upload(&self, dir: &Path, entry: &Upload, tags: &[String]) -> Result<()> {
+    pub async fn prepare_upload(&self, dir: &Path, entry: &Upload) -> Result<Prepared> {
         let key = &entry.key;
         let existing = self.existing(key).await?;
         ensure!(
@@ -310,6 +328,21 @@ impl<'a> Library<'a> {
             },
         )
         .await?;
+        Ok(Prepared {
+            photo,
+            cache,
+            original_stamp: None,
+        })
+    }
+
+    pub async fn upload(
+        &self,
+        dir: &Path,
+        entry: &Upload,
+        prepared: Prepared,
+        tags: &[String],
+    ) -> Result<()> {
+        let file = dir.join(entry.index.to_string());
         let companion = if let Some((video, index)) = &entry.video {
             let path = dir.join(index.to_string());
             ensure!(
@@ -324,17 +357,19 @@ impl<'a> Library<'a> {
         } else {
             None
         };
-        self.source.put_new(key, &file, &photo.digest).await?;
+        self.source
+            .put_new(&entry.key, &file, &prepared.photo.digest)
+            .await?;
         if let Some((video, path, digest)) = companion {
             self.source.put_new(video, &path, &digest).await?;
         }
-        self.save(photo, cache, tags, None).await
+        self.save(prepared, tags).await
     }
 
     pub async fn delete(&self, id: &str) -> Result<()> {
         // A failed job may be retried after the owner has restored the photo.
         // Serialize the final status check and deletion with restore operations.
-        let _lock = self.app.writer.lock().await;
+        let mut writer = self.app.writer.lock().await;
         let Some(old): Option<Existing> =
             sqlx::query_as("SELECT id,key,stamp,status,item FROM photos WHERE source=? AND id=?")
                 .bind(&self.source.id)
@@ -375,11 +410,37 @@ impl<'a> Library<'a> {
             .bind(id)
             .execute(&self.app.db)
             .await?;
+        writer.retired.push(old.item.revision().to_owned());
+        writer.changed.insert(id.to_owned());
         Ok(())
     }
 }
 
-// Cache files are immutable. Retire old revisions only after swapping the public snapshot.
+fn is_revision(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// Each processing pass creates a unique immutable revision. Publish the new
+// snapshot before removing superseded files, and release the lock before I/O.
+pub async fn publish(app: &App) -> crate::error::Result<()> {
+    let retired = {
+        let mut writer = app.writer.lock().await;
+        writer.flush(app).await?;
+        std::mem::take(&mut writer.retired)
+    };
+    let cache = app.cfg.data.join("cache");
+    for rev in retired {
+        if is_revision(&rev)
+            && let Err(e) = fs::remove_dir_all(cache.join(&rev)).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%e, "Cache cleanup failed");
+        }
+    }
+    Ok(())
+}
+
+// Only startup needs a full scan to catch interrupted operations.
 pub async fn sweep(app: &App) -> Result<()> {
     let keep: Vec<String> =
         sqlx::query_scalar("SELECT substr(json_extract(item,'$.thumbnailUrl'),-32) FROM photos")
@@ -389,8 +450,7 @@ pub async fn sweep(app: &App) -> Result<()> {
     let mut entries = fs::read_dir(app.cfg.data.join("cache")).await?;
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if (name.starts_with(".tmp")
-            || name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        if (name.starts_with(".tmp") || is_revision(&name))
             && !revisions.contains(name.as_str())
             && entry.file_type().await?.is_dir()
         {

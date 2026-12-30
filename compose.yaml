@@ -2,7 +2,7 @@ name: kura
 services:
   kura:
     build: .
-    image: kura:local
+    image: ${KURA_IMAGE:-kura:local}
     restart: unless-stopped
     init: true
     ports:
@@ -10,6 +10,12 @@ services:
     environment:
       KURA_ORIGIN: ${KURA_ORIGIN:-http://localhost:8080}
       KURA_UPLOAD_MB: ${KURA_UPLOAD_MB:-128}
+      KURA_OIDC_NAME: ${KURA_OIDC_NAME:-}
+      KURA_OIDC_ISSUER: ${KURA_OIDC_ISSUER:-}
+      KURA_OIDC_CLIENT_ID: ${KURA_OIDC_CLIENT_ID:-}
+      KURA_OIDC_CLIENT_SECRET: ${KURA_OIDC_CLIENT_SECRET:-}
+      KURA_OIDC_SUBJECT: ${KURA_OIDC_SUBJECT:-}
+      KURA_PASSWORD_LOGIN: ${KURA_PASSWORD_LOGIN:-}
       KURA_GITHUB_ID: ${KURA_GITHUB_ID:-}
       KURA_GITHUB_SECRET: ${KURA_GITHUB_SECRET:-}
     volumes:

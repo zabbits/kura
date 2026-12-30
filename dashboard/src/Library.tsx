@@ -1,10 +1,10 @@
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import type { FormEvent, MouseEvent } from 'react'
+import type { FormEvent, MouseEvent, ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { api, notify, report, sendTask, update } from './api'
-import { canLeave, markChanged } from './draft'
+import { canLeave, useEdits, useSave } from './draft'
 import { bytes, date, t, tags } from './i18n'
 import type { LibraryStatus, Photo, Photos, Summary } from './types'
 import type { Question } from './ui'
@@ -12,6 +12,7 @@ import { Button, Empty, Failure, Field, Loader, Modal, SymbolIcon, Tool } from '
 
 type Props = {
   status: LibraryStatus
+  mobile: boolean
   tag: string
   clearTag: () => void
   summary: Summary
@@ -24,9 +25,11 @@ const perPage = 96
 const cellGap = 10
 
 function Thumbnail({ item }: { item: Photo }) {
+  // Newly imported rows can precede publication of the public gallery snapshot.
+  const revision = new URL(item.thumbnailUrl, window.location.origin).search
   return (
     <img
-      src={item.status === 'visible' ? item.thumbnailUrl : `/api/admin/photos/${item.id}/thumb`}
+      src={`/api/admin/photos/${item.id}/thumb${revision}`}
       alt={item.title}
       decoding="async"
       draggable={false}
@@ -51,11 +54,10 @@ function Editor({
   destroy: () => void
   mobile: boolean
 }) {
-  const [busy, setBusy] = useState(false)
-  const [changed, setChanged] = useState(false)
-  const [show, setShow] = useState(false)
+  const { busy, save } = useSave()
+  const [preview, setPreview] = useState<'original' | 'thumbnail'>()
   const visible = photo.status === 'visible'
-  const [draft, setDraft] = useState({
+  const { draft, changed, edit, merge, reset } = useEdits({
     title: photo.title,
     description: photo.description,
     tags: photo.tags.join(', '),
@@ -63,35 +65,32 @@ function Editor({
   function bind(key: keyof typeof draft) {
     return {
       value: draft[key],
-      onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-        setChanged(true)
-        markChanged()
-        setDraft({ ...draft, [key]: e.target.value })
-      },
+      onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => edit(key, e.target.value),
+      disabled: busy,
     }
   }
-  async function submit(event: FormEvent<HTMLFormElement>) {
+  function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const names = draft.tags === photo.tags.join(', ') ? photo.tags : tags(draft.tags)
-    setBusy(true)
-    try {
-      await api(`photos/${photo.id}`, 'PATCH', { ...draft, tags: names })
-      setDraft({ ...draft, title: draft.title.trim(), tags: names.join(', ') })
-      setChanged(false)
-      markChanged(false)
+    const fields = merge()
+    if (!fields) {
+      return
+    }
+    const names = fields.tags === photo.tags.join(', ') ? photo.tags : tags(fields.tags)
+    void save(async () => {
+      await api(`photos/${photo.id}`, 'PATCH', { ...fields, tags: names })
+      await update('library')
+      reset()
       notify(t('common.saved'))
-      update('library')
-    }
-    catch (e) {
-      report(e)
-    }
-    finally {
-      setBusy(false)
-    }
+    })
   }
   const form = (
     <div className="detail-scroll">
-      <button className="preview" type="button" onClick={() => setShow(true)} aria-label={t('common.open')}>
+      <button
+        className="preview"
+        type="button"
+        onClick={() => setPreview(visible ? 'original' : 'thumbnail')}
+        aria-label={t('common.open')}
+      >
         <Thumbnail item={photo} />
       </button>
       <div className="file-summary">
@@ -129,7 +128,7 @@ function Editor({
           </a>
         </div>
       )}
-      <form onSubmit={submit} className="editor-form">
+      <form onSubmit={submit} className="editor-form" aria-busy={busy}>
         <Field label={t('photo.title')}>
           <input name="title" {...bind('title')} required maxLength={330} />
         </Field>
@@ -200,9 +199,16 @@ function Editor({
           </Button>
         )}
       </div>
-      {show && (
-        <Modal title={photo.title} close={() => setShow(false)} variant="lightbox">
-          {visible ? <img src={photo.originalUrl} alt={photo.title} /> : <Thumbnail item={photo} />}
+      {preview && (
+        <Modal title={photo.title} close={() => setPreview(undefined)} variant="lightbox">
+          {preview === 'original' ? (
+            <img src={photo.originalUrl} alt={photo.title} onError={() => setPreview('thumbnail')} />
+          ) : (
+            <>
+              <Thumbnail item={photo} />
+              {visible && <p className="help">{t('photo.thumbnailOnly')}</p>}
+            </>
+          )}
         </Modal>
       )}
     </div>
@@ -250,17 +256,17 @@ function TagsDialog({ ids, close, finish }: { ids: string[], close: () => void, 
       <form onSubmit={submit}>
         <div className="pair">
           <Field label={t('grid.selection', ids.length)}>
-            <select name="action">
+            <select name="action" disabled={busy}>
               <option value="addTags">{t('grid.addTags')}</option>
               <option value="removeTags">{t('grid.removeTags')}</option>
             </select>
           </Field>
           <Field label={t('photo.tags')}>
-            <input name="tags" required placeholder={t('photo.tagsHint')} />
+            <input name="tags" required placeholder={t('photo.tagsHint')} disabled={busy} />
           </Field>
         </div>
         <div className="modal-actions">
-          <Button onClick={close} kind="quiet">
+          <Button onClick={close} kind="quiet" disabled={busy}>
             {t('common.cancel')}
           </Button>
           <Button type="submit" busy={busy} kind="primary">
@@ -272,12 +278,28 @@ function TagsDialog({ ids, close, finish }: { ids: string[], close: () => void, 
   )
 }
 
-export function Library({ status, summary, tag, clearTag, ask, upload, sync }: Props) {
+function Filters({ short, close, children }: { short: boolean, close: () => void, children: ReactNode }) {
+  const fields = <div className="filters">{children}</div>
+  if (!short) {
+    return fields
+  }
+  return (
+    <Modal title={t('grid.filter')} close={close} variant="filter-dialog">
+      {fields}
+      <div className="modal-actions">
+        <Button kind="primary" onClick={close}>{t('common.done')}</Button>
+      </div>
+    </Modal>
+  )
+}
+
+export function Library({ status, mobile, summary, tag, clearTag, ask, upload, sync }: Props) {
   const [sort, setSort] = useState('added')
   const [search, setSearch] = useState('')
   const [query, setQuery] = useState('')
   const [filters, setFilters] = useState({ ...defaults, tag })
-  const [showFilters, setShowFilters] = useState(!!tag)
+  const [short, setShort] = useState(window.innerHeight <= 480)
+  const [showFilters, setShowFilters] = useState(!!tag && !short)
   const [editor, setEditor] = useState('')
   const [batch, setBatch] = useState(false)
   const [picked, setPicked] = useState<Set<string>>(() => new Set())
@@ -285,7 +307,6 @@ export function Library({ status, summary, tag, clearTag, ask, upload, sync }: P
   const anchorRef = useRef(-1)
   const contentRef = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
-  const [mobile, setMobile] = useState(window.innerWidth <= 920)
   const params = new URLSearchParams({ sort, status, search: query, ...filters, limit: String(perPage) }).toString()
   const photos = useInfiniteQuery({
     queryKey: ['photos', params],
@@ -300,7 +321,8 @@ export function Library({ status, summary, tag, clearTag, ask, upload, sync }: P
   const current = list.find(p => p.id === editor)
   const count = Object.values(filters).filter(Boolean).length
   const selected = list.filter(p => picked.has(p.id)).map(p => p.id)
-  const columns = Math.max(1, Math.floor((width + cellGap) / (mobile ? Math.min(size, 140) : size)))
+  const targetSize = mobile ? Math.min(size, short ? 130 : 140) : size
+  const columns = Math.max(1, Math.floor((width + cellGap) / targetSize))
   const cell = (width + cellGap) / columns
   const rows = Math.ceil(list.length / columns)
   const virtual = useVirtualizer({
@@ -317,12 +339,18 @@ export function Library({ status, summary, tag, clearTag, ask, upload, sync }: P
   }, [search])
   useEffect(() => {
     const el = contentRef.current!
-    const observer = new ResizeObserver(([entry]) => {
-      setWidth(entry.contentRect.width)
-      setMobile(window.innerWidth <= 920)
-    })
+    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
     observer.observe(el)
     return () => observer.disconnect()
+  }, [])
+  useEffect(() => {
+    const height = window.matchMedia('(max-height: 480px)')
+    function change() {
+      setShort(height.matches)
+      setShowFilters(false)
+    }
+    height.addEventListener('change', change)
+    return () => height.removeEventListener('change', change)
   }, [])
   useEffect(() => {
     virtual.measure()
@@ -347,7 +375,7 @@ export function Library({ status, summary, tag, clearTag, ask, upload, sync }: P
   }
   useEffect(() => {
     function escape(event: KeyboardEvent) {
-      if (event.key !== 'Escape' || document.querySelector('[role="dialog"]')) {
+      if (event.defaultPrevented || event.key !== 'Escape' || document.querySelector('[role="dialog"]')) {
         return
       }
       if (editor) {
@@ -496,7 +524,9 @@ export function Library({ status, summary, tag, clearTag, ask, upload, sync }: P
           <Button
             icon="filter"
             kind="quiet"
-            aria-pressed={showFilters}
+            aria-pressed={showFilters || count > 0}
+            aria-expanded={showFilters}
+            aria-haspopup={short ? 'dialog' : undefined}
             aria-label={t('grid.filter')}
             onClick={() => setShowFilters(!showFilters)}
           >
@@ -549,7 +579,7 @@ export function Library({ status, summary, tag, clearTag, ask, upload, sync }: P
           />
         </div>
         {showFilters && (
-          <div className="filters">
+          <Filters short={short} close={() => setShowFilters(false)}>
             {(['tag', 'camera', 'lens'] as const).map(key => (
               <Field key={key} label={t(key === 'tag' ? 'grid.tag' : key === 'camera' ? 'grid.camera' : 'grid.lens')}>
                 <select
@@ -590,7 +620,7 @@ export function Library({ status, summary, tag, clearTag, ask, upload, sync }: P
             >
               {t('common.reset')}
             </Button>
-          </div>
+          </Filters>
         )}
         {selected.length > 0 && (
           <div className="selection">

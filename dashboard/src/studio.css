@@ -368,6 +368,7 @@ b {
   width: min(426px, calc(100vw - 32px));
 }
 .confirmation p {
+  overflow-wrap: anywhere;
   color: var(--subtle);
   line-height: 1.75;
   font-size: 13px;
@@ -382,6 +383,9 @@ b {
   max-width: 85vw;
   min-width: 180px;
   object-fit: contain;
+}
+.lightbox .help {
+  margin-top: 10px;
 }
 .field {
   display: flex;
@@ -627,9 +631,6 @@ progress::-moz-progress-bar {
 .to-gallery svg {
   width: 16px;
 }
-.mobile-only {
-  display: none;
-}
 .drag-cover {
   z-index: 70;
   display: flex;
@@ -679,6 +680,7 @@ progress::-moz-progress-bar {
 }
 .login-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 19px;
   width: min(360px, 100%);
 }
@@ -702,6 +704,31 @@ progress::-moz-progress-bar {
 .login-form > .button {
   margin-top: 6px;
 }
+.login-form > .button,
+.oidc-settings .button.primary {
+  max-width: 100%;
+  height: auto;
+  min-height: 44px;
+  padding-block: 10px;
+  text-align: center;
+  line-height: 1.45;
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.login-divider {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.login-divider::before,
+.login-divider::after {
+  content: '';
+  flex: 1;
+  border-top: 1px solid var(--border);
+}
 .back-link {
   justify-self: center;
   font-size: 13px;
@@ -724,22 +751,16 @@ progress::-moz-progress-bar {
     --gut: 18px;
     --top: 66px;
   }
-  .mobile-only {
-    display: inline-flex;
-  }
   .sidebar {
     position: fixed;
     inset: 0 auto 0 0;
     z-index: 31;
-    transform: translateX(-101%);
-    visibility: hidden;
-    transition:
-      transform 0.22s ease,
-      visibility 0.22s;
+    animation: slide-in 0.22s ease;
   }
-  .sidebar.is-open {
-    transform: translateX(0);
-    visibility: visible;
+  @keyframes slide-in {
+    from {
+      transform: translateX(-100%);
+    }
   }
   .mobile-shade {
     z-index: 30;
@@ -822,6 +843,9 @@ progress::-moz-progress-bar {
   .side-bottom {
     padding-bottom: max(14px, env(safe-area-inset-bottom));
   }
+  .oidc-settings .button.primary {
+    width: 100%;
+  }
   .login-form .field input {
     font-size: 16px;
   }
@@ -836,6 +860,19 @@ progress::-moz-progress-bar {
   .topbar .count,
   .top-actions .to-gallery {
     display: none;
+  }
+}
+@media (max-height: 480px) {
+  :root {
+    --top: 52px;
+    --gut: 14px;
+  }
+  .sidebar {
+    overflow-y: auto;
+  }
+  .sidebar nav {
+    flex: 1 0 auto;
+    overflow: visible;
   }
 }
 @media (prefers-reduced-motion: reduce) {

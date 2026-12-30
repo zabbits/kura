@@ -14,7 +14,7 @@ use axum::{
     },
     routing::{delete, get, post},
 };
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{FromRow, types::Json as DbJson};
@@ -312,8 +312,7 @@ impl<'a> Progress<'a> {
             self.last_update = Instant::now();
         }
         if self.done < self.total && self.last_publish.elapsed() >= Duration::from_secs(5) {
-            let _lock = self.app.writer.lock().await;
-            self.app.refresh().await?;
+            library::publish(self.app).await?;
             self.last_publish = Instant::now();
         }
         Ok(())
@@ -345,15 +344,26 @@ fn reason(error: &anyhow::Error) -> &'static str {
     }
 }
 
-// True when the public snapshot may have changed.
-async fn run(app: &App, id: &str, work: Work) -> anyhow::Result<bool> {
+async fn run(app: &App, id: &str, work: Work) -> anyhow::Result<()> {
     let lib = &Library::new(app, app.snapshot.load().source.clone());
+    // Prepare at most one file ahead. Only the ordered consumer writes to
+    // storage and SQLite, preserving the upload retry cursor and row order.
+    const IN_FLIGHT: usize = 2;
     match work {
         Work::Upload { files, tags } => {
-            let dir = app.cfg.data.join("staging").join(id);
+            let dir = &app.cfg.data.join("staging").join(id);
             let mut progress = Progress::start(app, id, files.len()).await?;
-            for item in &files {
-                let result = lib.upload(&dir, item, &tags).await;
+            let mut prepared = stream::iter(files)
+                .map(|item| async move {
+                    let result = lib.prepare_upload(dir, &item).await;
+                    (item, result)
+                })
+                .buffered(IN_FLIGHT);
+            while let Some((item, photo)) = prepared.next().await {
+                let result = match photo {
+                    Ok(photo) => lib.upload(dir, &item, photo, &tags).await,
+                    Err(e) => Err(e),
+                };
                 if result.is_ok() {
                     // Completed entries are removed in order. At this point
                     // only earlier failures precede this item in the payload.
@@ -377,13 +387,18 @@ async fn run(app: &App, id: &str, work: Work) -> anyhow::Result<bool> {
             };
             let plan = lib.plan(filter).await?;
             let mut progress = Progress::start(app, id, plan.imports.len()).await?;
-            if plan.imports.is_empty() && plan.missing.is_empty() {
-                return Ok(false);
-            }
-            for (key, video) in &plan.imports {
-                progress
-                    .tick(key, lib.import(key, video.as_deref()).await)
-                    .await?;
+            let mut prepared = stream::iter(plan.imports)
+                .map(|(key, video)| async move {
+                    let result = lib.prepare_import(&key, video.as_deref()).await;
+                    (key, result)
+                })
+                .buffered(IN_FLIGHT);
+            while let Some((key, photo)) = prepared.next().await {
+                let result = match photo {
+                    Ok(photo) => lib.save(photo, &[]).await,
+                    Err(e) => Err(e),
+                };
+                progress.tick(&key, result).await?;
             }
             lib.mark_missing(&plan.missing).await?;
         }
@@ -394,7 +409,7 @@ async fn run(app: &App, id: &str, work: Work) -> anyhow::Result<bool> {
             }
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 async fn next(app: &App) -> anyhow::Result<bool> {
@@ -412,11 +427,7 @@ async fn next(app: &App) -> anyhow::Result<bool> {
     };
     app.signal("jobs");
     let result = run(app, &id, work).await;
-    let changed = !matches!(result, Ok(false));
-    if changed {
-        let _lock = app.writer.lock().await;
-        app.refresh().await?;
-    }
+    library::publish(app).await?;
     let message = if let Err(e) = result {
         let reason = reason(&e);
         tracing::warn!(job = id, reason, "Job failed");
@@ -436,9 +447,6 @@ async fn next(app: &App) -> anyhow::Result<bool> {
     app.signal("jobs");
     if state == "done" {
         let _ = fs::remove_dir_all(app.cfg.data.join("staging").join(&id)).await;
-    }
-    if changed && let Err(e) = library::sweep(app).await {
-        tracing::warn!(%e,"Cache cleanup failed");
     }
     sqlx::query("DELETE FROM jobs WHERE state='done' AND updated<unixepoch()-2592000")
         .execute(&app.db)

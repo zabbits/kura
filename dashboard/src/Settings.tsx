@@ -1,15 +1,15 @@
 import type { FormEvent, ReactNode } from 'react'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 
-import { api, notify, report, sendTask, update } from './api'
-import { canLeave, markChanged } from './draft'
+import { api, invalidate, notify, report, sendTask, startOidc, update } from './api'
+import { canLeave, markChanged, useEdits, useSave } from './draft'
 import { t } from './i18n'
-import type { Session, Settings, Site, StorageConfig } from './types'
+import type { OidcSettings, Session, Settings, Site, StorageConfig } from './types'
 import type { Question } from './ui'
 import { Button, Field, SymbolIcon } from './ui'
 
 type Ask = (q: Question) => void
-type Panel = 'gallery' | 'storage' | 'processing' | 'account'
+export type Panel = 'gallery' | 'storage' | 'processing' | 'account'
 const panels = {
   gallery: 'site.section',
   storage: 'nav.storage',
@@ -28,29 +28,23 @@ function Form({
   actions?: ReactNode
   label?: string
 }) {
-  const [busy, setBusy] = useState(false)
-  async function send(event: FormEvent<HTMLFormElement>) {
+  const { busy, save } = useSave()
+  function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    setBusy(true)
-    try {
-      await submit(event.currentTarget)
-    }
-    catch (e) {
-      report(e)
-    }
-    finally {
-      setBusy(false)
-    }
+    const form = event.currentTarget
+    void save(() => submit(form))
   }
   return (
-    <form className="preferences" onChange={() => markChanged()} onSubmit={send}>
-      {children}
-      <div className="submit-line">
-        {actions}
-        <Button type="submit" kind="primary" busy={busy}>
-          {label}
-        </Button>
-      </div>
+    <form className="preferences" onChangeCapture={() => markChanged()} onSubmit={send} aria-busy={busy}>
+      <fieldset disabled={busy}>
+        {children}
+        <div className="submit-line">
+          {actions}
+          <Button type="submit" kind="primary" busy={busy}>
+            {label}
+          </Button>
+        </div>
+      </fieldset>
     </form>
   )
 }
@@ -58,11 +52,13 @@ function Toggle({
   title,
   hint,
   checked,
+  disabled,
   change,
 }: {
   title: string
   hint?: string
   checked: boolean
+  disabled?: boolean
   change: (checked: boolean) => void
 }) {
   return (
@@ -71,19 +67,44 @@ function Toggle({
         {title}
         {hint && <small>{hint}</small>}
       </span>
-      <input type="checkbox" role="switch" checked={checked} onChange={e => change(e.target.checked)} />
+      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={e => change(e.target.checked)} />
     </label>
   )
 }
 
-async function saveSite(site: Site) {
-  await api('settings', 'PUT', site)
-  update('settings')
-  markChanged(false)
-  notify(t('common.saved'))
+function siteFields(site: Site) {
+  return {
+    ...site,
+    thumbSize: String(site.thumbSize),
+    quality: String(site.quality),
+    scanMinutes: String(site.scanMinutes),
+  }
 }
+
+function useSite(site: Site) {
+  const { draft, edit, merge, reset } = useEdits(siteFields(site))
+  async function save() {
+    // Both panels share a full-object PUT. Include other tabs' latest changes.
+    const latest = await api<Settings>('settings')
+    const fields = merge(siteFields(latest.site))
+    if (!fields) {
+      return
+    }
+    await api('settings', 'PUT', {
+      ...fields,
+      thumbSize: Number(fields.thumbSize),
+      quality: Number(fields.quality),
+      scanMinutes: Number(fields.scanMinutes),
+    })
+    await update('settings')
+    reset()
+    notify(t('common.saved'))
+  }
+  return { draft, edit, save }
+}
+
 function Gallery({ site, github }: { site: Site, github: boolean }) {
-  const [draft, setDraft] = useState(site)
+  const { draft, edit, save } = useSite(site)
   function bind(
     key:
       | 'title'
@@ -101,11 +122,11 @@ function Gallery({ site, github }: { site: Site, github: boolean }) {
     return {
       value: draft[key],
       onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
-        setDraft({ ...draft, [key]: event.target.value }),
+        edit(key, event.target.value),
     }
   }
   return (
-    <Form submit={() => saveSite(draft)}>
+    <Form submit={save}>
       <h2>{t('site.web')}</h2>
       <div className="pair">
         <Field label={t('site.name')}>
@@ -136,7 +157,7 @@ function Gallery({ site, github }: { site: Site, github: boolean }) {
         <Field label={t('site.projection')}>
           <select
             value={draft.mapProjection}
-            onChange={e => setDraft({ ...draft, mapProjection: e.target.value as Site['mapProjection'] })}
+            onChange={e => edit('mapProjection', e.target.value as Site['mapProjection'])}
           >
             <option value="mercator">{t('site.mercator')}</option>
             <option value="globe">{t('site.globe')}</option>
@@ -156,7 +177,7 @@ function Gallery({ site, github }: { site: Site, github: boolean }) {
         title={t('site.comments')}
         hint={t(github ? 'site.hasGithub' : 'site.noGithub')}
         checked={draft.comments}
-        change={comments => setDraft({ ...draft, comments })}
+        change={comments => edit('comments', comments)}
       />
       <details className="advanced">
         <summary>{t('site.advanced')}</summary>
@@ -167,7 +188,7 @@ function Gallery({ site, github }: { site: Site, github: boolean }) {
           <Field label={t('site.regionAccent')}>
             <select
               value={draft.regionAccent}
-              onChange={e => setDraft({ ...draft, regionAccent: e.target.value as Site['regionAccent'] })}
+              onChange={e => edit('regionAccent', e.target.value as Site['regionAccent'])}
             >
               <option value="system">{t('site.system')}</option>
               <option value="photo">{t('site.photo')}</option>
@@ -176,7 +197,7 @@ function Gallery({ site, github }: { site: Site, github: boolean }) {
           <Field label={t('site.regionLabels')}>
             <select
               value={draft.regionLabels}
-              onChange={e => setDraft({ ...draft, regionLabels: e.target.value as Site['regionLabels'] })}
+              onChange={e => edit('regionLabels', e.target.value as Site['regionLabels'])}
             >
               <option value="edge">{t('site.edge')}</option>
               <option value="floating">{t('site.floating')}</option>
@@ -319,31 +340,28 @@ function Storage({ settings, ask }: { settings: Settings, ask: Ask }) {
 }
 
 function Processing({ site, ask }: { site: Site, ask: Ask }) {
+  const { draft, edit, save } = useSite(site)
+  function bind(key: 'thumbSize' | 'quality' | 'scanMinutes') {
+    return {
+      value: draft[key],
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => edit(key, event.target.value),
+    }
+  }
   return (
     <>
-      <Form
-        submit={async (form) => {
-          const data = new FormData(form)
-          await saveSite({
-            ...site,
-            thumbSize: Number(data.get('size')),
-            quality: Number(data.get('quality')),
-            scanMinutes: Number(data.get('scan')),
-          })
-        }}
-      >
+      <Form submit={save}>
         <h2>{t('process.section')}</h2>
         <div className="pair">
           <Field label={t('process.size')}>
-            <input type="number" required min={320} max={2560} name="size" defaultValue={site.thumbSize} />
+            <input type="number" required min={320} max={2560} name="size" {...bind('thumbSize')} />
           </Field>
           <Field label={t('process.quality')}>
-            <input type="number" required min={40} max={100} name="quality" defaultValue={site.quality} />
+            <input type="number" required min={40} max={100} name="quality" {...bind('quality')} />
           </Field>
         </div>
         <p className="help">{t('process.help')}</p>
         <Field label={t('process.interval')} hint={t('process.manual')}>
-          <input type="number" min={0} max={10080} required name="scan" defaultValue={site.scanMinutes} />
+          <input type="number" min={0} max={10080} required name="scan" {...bind('scanMinutes')} />
         </Field>
       </Form>
       <Button
@@ -362,23 +380,24 @@ function Processing({ site, ask }: { site: Site, ask: Ask }) {
   )
 }
 
-function Account({ session }: { session: Session }) {
+function PasswordForm({ initial, email }: { initial: boolean, email: string | null }) {
   return (
     <Form
-      label={t('account.change')}
+      label={t(initial ? 'account.set' : 'account.change')}
       submit={async (form) => {
-        const data = new FormData(form)
-        await api('password', 'POST', { oldPassword: data.get('oldPassword'), password: data.get('password') })
+        await api('password', 'POST', Object.fromEntries(new FormData(form)))
         form.reset()
         markChanged(false)
+        await invalidate('session')
         notify(t('common.saved'))
       }}
     >
-      <h2>{session.email}</h2>
-      <input type="hidden" name="email" value={session.email || ''} autoComplete="username" />
-      <Field label={t('account.current')}>
-        <input type="password" required name="oldPassword" autoComplete="current-password" />
-      </Field>
+      <input type="hidden" name="email" value={email || ''} autoComplete="username" />
+      {!initial && (
+        <Field label={t('account.current')}>
+          <input type="password" required name="oldPassword" autoComplete="current-password" />
+        </Field>
+      )}
       <Field label={t('account.new')} hint={t('account.help')}>
         <input
           type="password"
@@ -393,8 +412,200 @@ function Account({ session }: { session: Session }) {
   )
 }
 
-export function SettingsPanel({ settings, session, ask }: { settings: Settings, session: Session, ask: Ask }) {
-  const [panel, setPanel] = useState<Panel>('gallery')
+function OidcForm({ config, locked, close }: { config: OidcSettings, locked: boolean, close: () => void }) {
+  const callbackRef = useRef<HTMLInputElement>(null)
+  const [enabled, setEnabled] = useState(config.enabled || !config.issuer)
+  const [issuer, setIssuer] = useState(config.issuer)
+  const [clientId, setClientId] = useState(config.clientId)
+  const [publicClient, setPublicClient] = useState(!!config.issuer && !config.hasSecret)
+  const [secretEntered, setSecretEntered] = useState(false)
+  const sameIssuer = issuer.trim() === config.issuer
+  const sameClient = sameIssuer && clientId.trim() === config.clientId
+  const keepSecret = config.hasSecret && sameClient
+  const changingSecret = publicClient ? config.hasSecret : !config.hasSecret || secretEntered
+  async function copyCallback() {
+    try {
+      await navigator.clipboard.writeText(config.callbackUrl)
+      notify(t('oidc.copied'))
+    }
+    catch {
+      callbackRef.current?.select()
+      notify(t('oidc.copyManually'))
+    }
+  }
+  async function save(form: HTMLFormElement) {
+    const fields = new FormData(form)
+    await api('settings/oidc', 'PUT', {
+      enabled,
+      name: fields.get('name'),
+      issuer,
+      clientId,
+      publicClient,
+      clientSecret: fields.get('clientSecret') || '',
+    })
+    markChanged(false)
+    await Promise.all([invalidate('settings'), invalidate('session')])
+    close()
+    notify(t('common.saved'))
+  }
+  return (
+    <Form
+      submit={save}
+      actions={<Button onClick={() => canLeave() && close()}>{t('common.cancel')}</Button>}
+    >
+      <h2>{t('oidc.configure')}</h2>
+      <Toggle
+        title={t('oidc.enabled')}
+        checked={enabled}
+        disabled={locked}
+        change={setEnabled}
+        hint={locked ? t('error.password_required') : undefined}
+      />
+      {enabled && (!config.subject || !sameIssuer) && <p className="oidc-warning">{t('oidc.first')}</p>}
+      <div className="field">
+        <div className="oidc-callback">
+          <Field label={t('oidc.callback')}>
+            <input ref={callbackRef} readOnly value={config.callbackUrl} onFocus={e => e.currentTarget.select()} />
+          </Field>
+          <Button onClick={() => void copyCallback()}>{t('oidc.copy')}</Button>
+        </div>
+        <small>{t('oidc.callbackHelp')}</small>
+      </div>
+      <Field label={t('oidc.issuer')} hint={t('oidc.issuerHelp')}>
+        <input
+          name="issuer"
+          type="url"
+          required
+          readOnly={locked}
+          value={issuer}
+          placeholder="https://id.example.com"
+          onChange={e => setIssuer(e.target.value)}
+        />
+      </Field>
+      <div className="pair">
+        <Field label={t('oidc.name')}>
+          <input name="name" required maxLength={64} defaultValue={config.name || 'OIDC'} placeholder="Pocket ID" />
+        </Field>
+        <Field label={t('oidc.clientId')}>
+          <input name="clientId" required readOnly={locked} value={clientId} onChange={e => setClientId(e.target.value)} />
+        </Field>
+      </div>
+      <Toggle
+        title={t('oidc.publicClient')}
+        checked={publicClient}
+        disabled={locked}
+        change={setPublicClient}
+        hint={publicClient && config.hasSecret ? t('oidc.forgetSecret') : undefined}
+      />
+      {!publicClient && (
+        <Field label={t('oidc.clientSecret')}>
+          <input
+            name="clientSecret"
+            type="password"
+            autoComplete="new-password"
+            required={!keepSecret}
+            disabled={locked}
+            placeholder={keepSecret ? t('oidc.keepSecret') : undefined}
+            onChange={e => setSecretEntered(!!e.target.value.trim())}
+          />
+        </Field>
+      )}
+      {config.enabled && (!enabled || !sameClient || changingSecret) && <p className="oidc-warning">{t('oidc.revoke')}</p>}
+    </Form>
+  )
+}
+
+function Account({ session, config, ask }: { session: Session, config: OidcSettings, ask: Ask }) {
+  const { email, oidc, oidcSession, passwordLogin, passwordManaged, canSetPassword } = session
+  const [editing, setEditing] = useState(false)
+  const [busy, setBusy] = useState(false)
+  if (editing) {
+    return <OidcForm config={config} locked={!passwordLogin} close={() => setEditing(false)} />
+  }
+  async function signIn() {
+    if (!canLeave()) {
+      return
+    }
+    setBusy(true)
+    try {
+      await startOidc({ fromAccount: true })
+    }
+    catch (error) {
+      report(error)
+      setBusy(false)
+    }
+  }
+  function change(enabled: boolean) {
+    ask({
+      title: t(enabled ? 'account.enable' : 'account.disable'),
+      body: enabled ? t('account.enableHelp') : t('account.disableHelp').replace('{provider}', () => oidc || ''),
+      action: t(enabled ? 'account.enable' : 'account.disable'),
+      danger: !enabled,
+      run: async () => {
+        await api('password-login', 'POST', { enabled })
+        markChanged(false)
+        await invalidate('session')
+        notify(t('common.saved'))
+      },
+    })
+  }
+  return (
+    <>
+      <div className="preferences">
+        <h2>{email}</h2>
+        {oidc && (
+          <>
+            <p className="help">{t(oidcSession ? 'account.via' : 'account.available').replace('{provider}', () => oidc)}</p>
+            {canSetPassword
+              ? <p className="help">{t('account.setHelp')}</p>
+              : (
+                  <Toggle
+                    title={t('account.passwordLogin')}
+                    hint={passwordManaged ? t('error.password_managed') : oidcSession ? undefined : t('error.oidc_required')}
+                    checked={passwordLogin}
+                    disabled={passwordManaged || !oidcSession}
+                    change={change}
+                  />
+                )}
+          </>
+        )}
+      </div>
+      <section className="preferences oidc-settings">
+        <div className="oidc-heading">
+          <h2>{t('oidc.section')}</h2>
+          {!config.managed && <Button onClick={() => canLeave() && setEditing(true)}>{t('oidc.configure')}</Button>}
+        </div>
+        {config.issuer
+          ? (
+              <div className="help">
+                <p>{config.issuer}</p>
+                {config.subject && <p>{t('oidc.bound').replace('{subject}', () => config.subject!)}</p>}
+                {!config.enabled && <p>{t('oidc.disabled')}</p>}
+                {config.managed && <p>{t('error.oidc_managed')}</p>}
+              </div>
+            )
+          : <p className="help">{t('oidc.intro')}</p>}
+        {oidc && !config.subject && <p className="oidc-warning">{t('oidc.first')}</p>}
+        {oidc && !oidcSession && (
+          <div>
+            <Button kind="primary" busy={busy} onClick={() => void signIn()}>
+              {config.subject ? t('login.oidc').replace('{provider}', () => oidc) : t('oidc.bind')}
+            </Button>
+          </div>
+        )}
+      </section>
+      {(passwordLogin || canSetPassword) && <PasswordForm initial={canSetPassword} email={email} />}
+    </>
+  )
+}
+
+export function SettingsPanel({ settings, session, ask, panel, select }: {
+  settings: Settings
+  session: Session
+  ask: Ask
+  panel: Panel
+  select: (panel: Panel) => void
+}) {
   return (
     <div className="page-scroll">
       <div className="settings-body">
@@ -403,11 +614,7 @@ export function SettingsPanel({ settings, session, ask }: { settings: Settings, 
             <button
               key={key}
               aria-pressed={panel === key}
-              onClick={() => {
-                if (key !== panel && canLeave()) {
-                  setPanel(key)
-                }
-              }}
+              onClick={() => select(key)}
               type="button"
             >
               {t(panels[key])}
@@ -417,7 +624,7 @@ export function SettingsPanel({ settings, session, ask }: { settings: Settings, 
         {panel === 'gallery' && <Gallery site={settings.site} github={session.github} />}
         {panel === 'storage' && <Storage settings={settings} ask={ask} />}
         {panel === 'processing' && <Processing site={settings.site} ask={ask} />}
-        {panel === 'account' && <Account session={session} />}
+        {panel === 'account' && <Account session={session} config={settings.oidc} ask={ask} />}
       </div>
     </div>
   )

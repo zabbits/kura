@@ -1,4 +1,15 @@
-export type Session = { setup: boolean, owner: boolean, email: string | null, maxBytes: number, github: boolean }
+export type Session = {
+  setup: boolean
+  owner: boolean
+  email: string | null
+  maxBytes: number
+  github: boolean
+  oidc: string | null
+  oidcSession: boolean
+  passwordLogin: boolean
+  passwordManaged: boolean
+  canSetPassword: boolean
+}
 
 export type Site = {
   title: string
@@ -32,7 +43,17 @@ export type StorageConfig = {
   virtualHost: boolean
 }
 
-export type Settings = { site: Site, storage: StorageConfig, origin: string, localRoot: string }
+export type OidcSettings = {
+  managed: boolean
+  enabled: boolean
+  name: string
+  issuer: string
+  clientId: string
+  hasSecret: boolean
+  callbackUrl: string
+  subject: string | null
+}
+export type Settings = { site: Site, storage: StorageConfig, oidc: OidcSettings, origin: string, localRoot: string }
 export type Summary = {
   visible: number
   removed: number

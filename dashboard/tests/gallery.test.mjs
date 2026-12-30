@@ -1,53 +1,16 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 // eslint-disable-next-line test/no-import-node-test -- This standalone dashboard uses node --test.
 import { it } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
 
 import { chromium } from 'playwright'
 
-const root = fileURLToPath(new URL('../../', import.meta.url))
-
-async function launch(dir) {
-  const socket = createServer().listen(0, '127.0.0.1')
-  await once(socket, 'listening')
-  const address = `127.0.0.1:${socket.address().port}`
-  await new Promise(resolve => socket.close(resolve))
-  const origin = `http://${address}`
-  const processEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('KURA_')))
-  const server = spawn(join(root, 'target/debug/kura'), [], {
-    cwd: root,
-    env: {
-      ...processEnv,
-      KURA_DATA: join(dir, 'data'),
-      KURA_PHOTOS: join(dir, 'photos'),
-      KURA_BIND: address,
-      KURA_ORIGIN: origin,
-    },
-    stdio: ['ignore', 'inherit', 'inherit'],
-  })
-  const exited = once(server, 'exit')
-  const stop = async () => {
-    server.kill()
-    await exited
-  }
-  for (let attempt = 0; attempt < 150 && server.exitCode === null; attempt++) {
-    const up = await fetch(`${origin}/healthz`).catch(() => null)
-    if (up?.ok) {
-      return { origin, stop }
-    }
-    await delay(100)
-  }
-  await stop()
-  throw new Error('Kura did not start')
-}
+import upstream from '../../gallery/upstream.json' with { type: 'json' }
+import { launch } from './server.mjs'
 
 it('publish, view, unpublish and restore without rebuilding the gallery', { timeout: 90000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'kura-browser-'))
@@ -105,7 +68,13 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
     return canvas.toDataURL('image/jpeg').split(',')[1]
   })
   await writeFile(file, jpeg, 'base64')
-  await page.locator('input[type=file]').setInputFiles(file)
+  const picker = page.locator('input[type=file]')
+  const { SUPPORTED_FORMATS } = await import(`../../.cache/afilmory/${upstream.revision}/packages/builder/src/constants/index.ts`)
+  const accepted = (await picker.getAttribute('accept')).split(',')
+  for (const ext of SUPPORTED_FORMATS) {
+    assert.ok(accepted.includes(ext), `Upload should accept Afilmory's ${ext} files`)
+  }
+  await picker.setInputFiles(file)
   await page.locator('input[name=folder]').fill('沿海/冬')
   await page.locator('.upload-dialog input[name=tags]').fill('Ocean, Film')
   await page.locator('.upload-dialog .primary').click()
@@ -122,7 +91,6 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
   const visitor = await open()
   await visitor.goto(`${origin}/`, { waitUntil: 'domcontentloaded' })
   const manifest = await visitor.evaluate(() => window.__MANIFEST__)
-  const upstream = JSON.parse(await readFile(join(root, 'gallery/upstream.json'), 'utf8'))
   assert.equal(manifest.version, upstream.manifestVersion)
   assert.equal(manifest.data.length, 1)
   const photo = manifest.data[0]

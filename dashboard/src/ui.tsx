@@ -106,6 +106,8 @@ export function Modal({
   variant?: string
   locked?: boolean
 }) {
+  // These controlled dialogs are mounted by their caller without a Dialog.Trigger.
+  const [trigger] = useState(() => document.activeElement)
   return (
     <Dialog.Root
       open
@@ -117,7 +119,16 @@ export function Modal({
     >
       <Dialog.Portal>
         <Dialog.Overlay className="scrim" />
-        <Dialog.Content aria-describedby={undefined} className={`modal ${variant}`}>
+        <Dialog.Content
+          aria-describedby={undefined}
+          className={`modal ${variant}`}
+          onCloseAutoFocus={(event) => {
+            if (trigger instanceof HTMLElement && trigger.isConnected) {
+              event.preventDefault()
+              trigger.focus({ preventScroll: true })
+            }
+          }}
+        >
           <div className="modal-heading">
             <Dialog.Title>{title}</Dialog.Title>
             <Tool label={t('common.close')} icon="close" onClick={close} disabled={locked} />

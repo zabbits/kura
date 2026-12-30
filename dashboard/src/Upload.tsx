@@ -32,22 +32,102 @@ function validate(files: File[], limit: number) {
   return ''
 }
 
-function Preview({ file }: { file: File }) {
-  const [preview, setPreview] = useState('')
-  useEffect(() => {
-    if (!file.type.startsWith('image/')) {
+// Browsers can allocate a full image even when asked for a small bitmap.
+// Serialize decodes and retain only the 2x thumbnail for each 36px icon.
+let previews = Promise.resolve()
+const previewSize = 72
+const maxAutoPixels = 16 * 1024 * 1024 // 64 MiB at four bytes per pixel
+
+async function needsPreviewClick(file: File) {
+  // TIFF dimensions require parsing its directories. Leave it to the viewer.
+  if (file.type === 'image/tiff' || /\.tiff?$/i.test(file.name)) {
+    return true
+  }
+  if (file.type !== 'image/png' && !/\.png$/i.test(file.name)) {
+    return false
+  }
+  // PNG stores width and height at fixed offsets in its first chunk (IHDR).
+  const header = new DataView(await file.slice(0, 24).arrayBuffer())
+  return header.byteLength === 24 && header.getUint32(12) === 0x49484452
+    && header.getUint32(16) * header.getUint32(20) > maxAutoPixels
+}
+
+async function thumbnail(file: File, canvas: HTMLCanvasElement) {
+  const image = await createImageBitmap(file)
+  try {
+    if (!canvas.isConnected) {
       return
     }
-    const url = URL.createObjectURL(file)
-    setPreview(url)
-    return () => URL.revokeObjectURL(url)
-  }, [file])
+    const side = Math.min(image.width, image.height)
+    const x = (image.width - side) / 2
+    const y = (image.height - side) / 2
+    canvas.getContext('2d')!.drawImage(image, x, y, side, side, 0, 0, previewSize, previewSize)
+  }
+  finally {
+    image.close()
+  }
+}
+
+function Preview({ file, limit, busy }: { file: File, limit: number, busy: boolean }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const [state, setState] = useState<'auto' | 'deferred' | 'requested' | 'ready' | 'failed'>('auto')
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (busy || !canvas || !window.createImageBitmap || (state !== 'auto' && state !== 'requested')) {
+      return
+    }
+    let visible = false
+    let queued = false
+    const observer = new IntersectionObserver((entries) => {
+      visible = entries.at(-1)!.isIntersecting
+      if (!visible || queued) {
+        return
+      }
+      queued = true
+      previews = previews.then(async () => {
+        if (!visible || !canvas.isConnected) {
+          queued = false
+          return
+        }
+        observer.disconnect()
+        try {
+          if (state === 'auto' && await needsPreviewClick(file)) {
+            setState('deferred')
+          }
+          else if (visible) {
+            await thumbnail(file, canvas)
+            setState('ready')
+          }
+        }
+        catch {
+          setState('failed')
+          if (visible && state === 'requested') {
+            notify(t('upload.noPreview'))
+          }
+        }
+      })
+    })
+    observer.observe(canvas.parentElement!)
+    return () => {
+      visible = false
+      observer.disconnect()
+    }
+  }, [file, state, busy])
   return (
     <div className="file-icon">
-      {preview ? (
-        <img alt="" src={preview} onError={() => setPreview('')} />
+      {file.size <= limit && (file.type.startsWith('image/') || /\.(?:png|tiff?)$/i.test(file.name)) && (
+        <canvas ref={canvasRef} width={previewSize} height={previewSize} hidden={state !== 'ready'} aria-hidden />
+      )}
+      {state === 'deferred' || state === 'requested' ? (
+        <Tool
+          icon="eye"
+          label={`${t('upload.preview')} ${file.name}`}
+          busy={state === 'requested'}
+          disabled={busy}
+          onClick={() => setState('requested')}
+        />
       ) : (
-        <SymbolIcon name={video(file.name) ? 'video-camera' : 'pic'} />
+        state !== 'ready' && <SymbolIcon name={video(file.name) ? 'video-camera' : 'pic'} />
       )}
     </div>
   )
@@ -169,7 +249,7 @@ export function Upload({ initial, limit, close }: { initial: File[], limit: numb
             <div className="file-list">
               {entries.map(({ file, id }) => (
                 <div className="file-row" key={id}>
-                  <Preview file={file} />
+                  <Preview file={file} limit={limit} busy={busy} />
                   <strong title={file.name}>{file.name}</strong>
                   <small>{bytes(file.size)}</small>
                   <Tool

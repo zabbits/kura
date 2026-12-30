@@ -22,8 +22,43 @@ pub struct Config {
     pub web: PathBuf,
     pub max_bytes: usize,
     pub github: Option<(String, String)>,
+    pub oidc: Option<OidcConfig>,
+    pub password_login: Option<bool>,
     pub setup: Option<String>,
     pub exiftool: PathBuf,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcConfig {
+    pub enabled: bool,
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub name: String,
+    // An optional deployment override. The dashboard never supplies a subject.
+    #[serde(skip)]
+    pub subject: Option<String>,
+}
+
+impl OidcConfig {
+    fn from_env() -> Result<Option<Self>> {
+        let issuer = secret("KURA_OIDC_ISSUER")?;
+        let client_id = secret("KURA_OIDC_CLIENT_ID")?;
+        let client_secret = secret("KURA_OIDC_CLIENT_SECRET")?;
+        let subject = secret("KURA_OIDC_SUBJECT")?;
+        if issuer.is_none() && client_id.is_none() && client_secret.is_none() && subject.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            enabled: true,
+            issuer: issuer.context("Set KURA_OIDC_ISSUER to the OIDC issuer URL")?,
+            client_id: client_id.context("Set KURA_OIDC_CLIENT_ID")?,
+            client_secret,
+            subject,
+            name: secret("KURA_OIDC_NAME")?.unwrap_or_else(|| "OIDC".into()),
+        }))
+    }
 }
 
 fn secret(key: &str) -> Result<Option<String>> {
@@ -60,6 +95,11 @@ impl Config {
             web: path("KURA_WEB", "dist"),
             max_bytes: mb * 1024 * 1024,
             github: secret("KURA_GITHUB_ID")?.zip(secret("KURA_GITHUB_SECRET")?),
+            oidc: OidcConfig::from_env()?,
+            password_login: secret("KURA_PASSWORD_LOGIN")?
+                .map(|value| value.parse())
+                .transpose()
+                .context("KURA_PASSWORD_LOGIN must be true or false")?,
             setup: secret("KURA_SETUP_TOKEN")?,
             exiftool: path("EXIFTOOL_PATH", "exiftool"),
         })

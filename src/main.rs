@@ -1,4 +1,5 @@
 use anyhow::Context;
+use axum::serve::ListenerExt;
 use kura::config::Config;
 use std::{net::SocketAddr, time::Duration};
 use tracing_subscriber::EnvFilter;
@@ -14,7 +15,13 @@ async fn main() -> anyhow::Result<()> {
     let server = kura::build(cfg).await?;
     let listener = tokio::net::TcpListener::bind(address)
         .await
-        .context("Listening on KURA_BIND")?;
+        .context("Listening on KURA_BIND")?
+        .tap_io(|socket| {
+            // Send the small HTML tail immediately after the manifest.
+            if let Err(error) = socket.set_nodelay(true) {
+                tracing::debug!(%error, "Could not enable TCP_NODELAY");
+            }
+        });
     tracing::info!("Kura listening on {address}. Gallery {origin}/ · Admin {origin}/platform/");
     let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
     let serve = axum::serve(

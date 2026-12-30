@@ -7,8 +7,8 @@ Kura 在构建时获取 Afilmory，在运行时由 Rust 提供 HTML 和媒体。
 ## 构建
 
 ```sh
-make install
-make gallery
+just install
+just gallery
 ```
 
 1. [下载脚本](fetch.mjs) 按[版本文件](upstream.json) 中的完整提交号下载 GitHub 归档。
@@ -30,11 +30,11 @@ make gallery
 选择已审查的 Afilmory 提交，将其完整的 40 位提交号赋给 `REV`，再执行以下命令。
 
 ```sh
-make gallery-update REV="$REV"
+just gallery-update "$REV"
 git diff -- gallery/upstream.json
-make check
+just check
 dashboard/node_modules/.bin/playwright install chromium
-make browser
+just browser
 ```
 
 `gallery-update` 下载指定版本，计算新归档的校验值并写入版本文件，随后安装依赖。

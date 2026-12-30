@@ -1,0 +1,301 @@
+import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+// eslint-disable-next-line test/no-import-node-test -- This standalone dashboard uses node --test.
+import { it } from 'node:test'
+
+import { chromium } from 'playwright'
+
+import { launch, root } from './server.mjs'
+
+const fixture = join(root, 'tests/fixtures/stripes.png')
+
+async function dashboard(t, env = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'kura-admin-'))
+  const { origin, stop } = await launch(dir, env)
+  const browser = await chromium.launch()
+  t.after(async () => {
+    await browser.close()
+    await stop()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const context = await browser.newContext({ locale: 'en-US', reducedMotion: 'reduce' })
+  context.setDefaultTimeout(8000)
+  const page = await context.newPage()
+  const token = (await readFile(join(dir, 'data/setup-token'), 'utf8')).trim()
+  const admin = `${origin}/api/admin`
+  const url = `${origin}/platform/`
+  const response = await page.request.post(`${admin}/setup`, {
+    data: { token, title: 'Kura', email: 'owner@example.org', password: randomUUID() },
+  })
+  assert.ok(response.ok())
+  await page.goto(url)
+  await page.locator('.studio').waitFor()
+  return { browser, page, url, admin, dir }
+}
+
+async function publish(page) {
+  await page.locator('.top-actions .primary').click()
+  await page.locator('input[type=file]').setInputFiles(fixture)
+  await page.locator('.upload-dialog input[name=tags]').fill('Test')
+  await page.locator('.upload-dialog .primary').click()
+  await page.waitForFunction(() => document.querySelector('.picture img')?.naturalWidth > 0)
+}
+
+it('limits thumbnail decodes, skips removed rows and uploads the original file', async (t) => {
+  const { page, dir } = await dashboard(t)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.evaluate(() => {
+    const decode = window.createImageBitmap
+    const gate = Promise.withResolvers()
+    window.resume = gate.resolve
+    const started = []
+    const closed = []
+    window.previews = { started, closed }
+    window.createImageBitmap = async (file) => {
+      started.push(file.name)
+      await gate.promise
+      const bitmap = await decode(file)
+      const close = bitmap.close.bind(bitmap)
+      bitmap.close = () => {
+        close()
+        closed.push(file.name)
+      }
+      return bitmap
+    }
+  })
+  const buffer = await readFile(fixture)
+  const files = Array.from({ length: 12 }, (_, i) => ({ name: `${i}.png`, mimeType: 'image/png', buffer }))
+  files[2].buffer = Buffer.from('unreadable image')
+  await page.locator('.top-actions .primary').click()
+  await page.locator('input[type=file]').setInputFiles(files)
+  const first = await page.waitForFunction(() => window.previews.started[0])
+  const removed = (await first.jsonValue()) === '1.png' ? 0 : 1
+  await page.locator('.file-row').nth(removed).locator('button').click()
+  assert.equal(await page.evaluate(() => window.previews.started.length), 1)
+  await page.evaluate(() => window.resume())
+  await page.waitForFunction(() => window.previews.closed.length >= 3)
+  const { started, closed } = await page.evaluate(() => window.previews)
+  assert.ok(!started.includes(`${removed}.png`) && !started.includes('11.png'))
+  assert.ok(started.includes('2.png') && closed.includes('3.png'))
+  assert.ok(await page.locator('.file-row').nth(1).locator('canvas').isHidden())
+  await page.locator('.file-row').last().scrollIntoViewIfNeeded()
+  await page.locator('.file-row').last().locator('canvas').waitFor()
+  await page.keyboard.press('Escape')
+  await publish(page)
+  assert.deepEqual(await readFile(join(dir, 'photos/stripes.png')), buffer)
+})
+
+it('shows the admin thumbnail while the public original is unavailable', async (t) => {
+  const { page, admin } = await dashboard(t)
+  await publish(page)
+  const { items } = await (await page.request.get(`${admin}/photos`)).json()
+  const src = await page.locator('.picture img').getAttribute('src')
+  assert.equal(src, `/api/admin/photos/${items[0].id}/thumb${new URL(items[0].thumbnailUrl, admin).search}`)
+  await page.route(new URL(items[0].originalUrl, admin).href, route => route.fulfill({ status: 404 }))
+  await page.locator('.picture').click()
+  await page.locator('.preview').click()
+  await page.getByText(/Showing the thumbnail/).waitFor()
+  await page.waitForFunction(() => document.querySelector('.lightbox img')?.naturalWidth > 0)
+  assert.equal(await page.locator('.lightbox img').getAttribute('src'), src)
+})
+
+it('defers large PNG and TIFF previews until requested and keeps upload available on decode failure', async (t) => {
+  const { page } = await dashboard(t)
+  // Only the PNG header is needed to check the dimensions before decoding.
+  const header = (await readFile(fixture)).subarray(0, 24)
+  header.writeUInt32BE(6000, 16)
+  header.writeUInt32BE(4000, 20)
+  await page.evaluate(() => {
+    window.decoded = []
+    window.createImageBitmap = async (file) => {
+      window.decoded.push(file.name)
+      throw new Error('Unsupported image')
+    }
+  })
+  await page.locator('.top-actions .primary').click()
+  await page.locator('input[type=file]').setInputFiles([
+    { name: 'wide.PNG', mimeType: 'image/png', buffer: header },
+    { name: 'print.tif', mimeType: 'image/tiff', buffer: await readFile(join(root, 'tests/fixtures/stripes.tif')) },
+  ])
+  const preview = page.getByRole('button', { name: 'Preview wide.PNG' })
+  await preview.waitFor()
+  await page.getByRole('button', { name: 'Preview print.tif' }).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.decoded), [])
+  await preview.click()
+  await page.getByText(/couldn't preview/).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.decoded), ['wide.PNG'])
+  assert.ok(await page.locator('.upload-dialog .primary').isEnabled())
+})
+
+it('keeps the selection behind the drawer and leaves a full row visible on short screens', async (t) => {
+  const { page } = await dashboard(t)
+  await publish(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  const menu = page.getByRole('button', { name: 'Menu', exact: true })
+  const pick = page.getByRole('button', { name: 'Select loaded' })
+  await pick.click()
+  await menu.focus()
+  await page.keyboard.press('Enter')
+  const drawer = page.getByRole('dialog', { name: 'Menu' })
+  await drawer.locator(':focus').waitFor()
+  for (const key of ['Shift+Tab', 'Tab', 'Tab']) {
+    await page.keyboard.press(key)
+    assert.ok(await drawer.locator(':focus').isVisible())
+  }
+  await page.keyboard.press('Escape')
+  await menu.and(page.locator(':focus')).waitFor()
+  await page.locator('.selection').waitFor()
+  await menu.click()
+  await page.setViewportSize({ width: 1200, height: 720 })
+  await page.locator('.studio > .sidebar').waitFor()
+  await page.setViewportSize({ width: 568, height: 320 })
+  await menu.waitFor()
+  assert.equal(await drawer.count(), 0)
+  const filters = page.getByRole('button', { name: 'Filters' })
+  await filters.click()
+  await page.getByRole('combobox', { name: 'Tag', exact: true }).selectOption('Test')
+  await page.getByRole('button', { name: 'Done' }).click()
+  await filters.and(page.locator(':focus')).waitFor()
+  assert.equal(await filters.locator('b').textContent(), '1')
+  await pick.click()
+  for (const [width, height] of [[568, 320], [640, 360], [844, 390]]) {
+    await page.setViewportSize({ width, height })
+    await page.waitForFunction(() =>
+      document.querySelector('.grid-scroll').clientHeight >= document.querySelector('.tile.picked')?.clientHeight)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width)
+  }
+  await filters.click()
+  await page.getByRole('button', { name: 'Reset' }).click()
+  await page.keyboard.press('Escape')
+  await page.locator('.filters').waitFor({ state: 'detached' })
+  await filters.and(page.locator(':focus')).waitFor()
+  assert.equal(await filters.locator('b').count(), 0)
+})
+
+it('tracks settings history and preserves the account draft through cancellation and failed saves', async (t) => {
+  const { page, url, admin } = await dashboard(t)
+  const selected = page.locator('.panel-tabs [aria-pressed=true]')
+  await page.goto(`${url}#settings`)
+  await selected.filter({ hasText: 'Gallery' }).waitFor()
+  await page.goto(`${url}#settings/account`)
+  await selected.filter({ hasText: 'Account' }).waitFor()
+  await page.locator('.nav-link').filter({ hasText: 'Settings' }).click()
+  await selected.filter({ hasText: 'Gallery' }).waitFor()
+  await page.locator('.panel-tabs').getByText('Processing').click()
+  await page.waitForURL(`${url}#settings/processing`)
+  await page.goBack()
+  await selected.filter({ hasText: 'Gallery' }).waitFor()
+  await page.goForward()
+  await selected.filter({ hasText: 'Processing' }).waitFor()
+  await page.locator('.panel-tabs').getByText('Account').click()
+  await page.reload()
+  await page.getByRole('button', { name: 'Configure OIDC' }).click()
+  const name = page.locator('input[name=name]')
+  await name.fill('Photo ID')
+  const cancel = page.waitForEvent('dialog').then(dialog => dialog.dismiss())
+  await page.goBack()
+  await cancel
+  await page.waitForURL(`${url}#settings/account`)
+  assert.equal(await name.inputValue(), 'Photo ID')
+
+  await page.locator('input[name=issuer]').fill('http://localhost:8099')
+  await page.locator('input[name=clientId]').fill('example')
+  await page.locator('input[name=clientSecret]').fill('example')
+  const gate = Promise.withResolvers()
+  await page.route(`${admin}/settings/oidc`, async (route) => {
+    await gate.promise
+    await route.fulfill({ status: 400, json: { error: 'invalid_form' } })
+  })
+  const sending = page.waitForRequest(`${admin}/settings/oidc`)
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  const request = await sending
+  assert.equal(request.postDataJSON().name, 'Photo ID')
+  assert.ok(await name.isDisabled())
+  assert.ok(await page.getByRole('button', { name: 'Cancel' }).isDisabled())
+  gate.resolve()
+  await page.getByRole('alert').waitFor()
+  assert.ok(await name.isEnabled())
+  assert.equal(await name.inputValue(), 'Photo ID')
+})
+
+it('wraps long provider names on the account and login screens', async (t) => {
+  const provider = 'Photography'.padEnd(64, 'W')
+  const { browser, page, url } = await dashboard(t, {
+    KURA_OIDC_NAME: provider,
+    KURA_OIDC_ISSUER: 'http://localhost:8099',
+    KURA_OIDC_CLIENT_ID: 'demo',
+    KURA_OIDC_SUBJECT: 'owner-1',
+  })
+  await page.goto(`${url}#settings/account`)
+  const login = await browser.newPage({ locale: 'zh-CN' })
+  await login.goto(url)
+  for (const screen of [page, login]) {
+    const button = screen.getByRole('button', { name: new RegExp(provider) })
+    await button.waitFor()
+    for (const width of [320, 360, 390]) {
+      await screen.setViewportSize({ width, height: 720 })
+      assert.equal(await screen.evaluate(() => (document.querySelector('.page-scroll') ?? document.documentElement).scrollWidth), width)
+      assert.ok(await button.evaluate(e => e.scrollHeight <= e.clientHeight && e.scrollWidth <= e.clientWidth))
+    }
+  }
+})
+
+async function save(page) {
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await page.locator('form[aria-busy=false]').waitFor()
+}
+
+it('merges edits from two tabs and asks before overwriting the same field', async (t) => {
+  const { page, url, admin } = await dashboard(t)
+  await publish(page)
+  const other = await page.context().newPage()
+  await page.goto(`${url}#settings`)
+  await other.goto(`${url}#settings/processing`)
+  await page.getByLabel('Gallery name').fill('North')
+  await other.locator('input[name=size]').fill('1920')
+  await save(other)
+  await save(page)
+  const { site } = await (await page.request.get(`${admin}/settings`)).json()
+  assert.equal(site.thumbSize, 1920)
+  assert.equal(site.title, 'North')
+
+  for (const tab of [page, other]) {
+    await tab.goto(`${url}#visible`)
+    await tab.locator('.picture').click()
+  }
+  const title = page.locator('.editor-form input[name=title]')
+  const description = page.locator('.editor-form textarea')
+  await description.fill('Sunrise')
+  await other.locator('.editor-form input[name=title]').fill('Harbour')
+  await save(other)
+  await page.waitForFunction(() => document.querySelector('.editor-form input[name=title]').value === 'Harbour')
+  assert.equal(await description.inputValue(), 'Sunrise')
+  const gate = Promise.withResolvers()
+  await page.route(`${admin}/photos/*`, async (route) => {
+    await gate.promise
+    await route.continue()
+  }, { times: 1 })
+  await page.locator('.editor-form .primary').click()
+  await page.locator('.editor-form[aria-busy=true]').waitFor()
+  assert.ok(await title.isDisabled() && await description.isDisabled())
+  gate.resolve()
+  await page.locator('.editor-form[aria-busy=false]').waitFor()
+  const photo = async () => (await (await page.request.get(`${admin}/photos`)).json()).items[0]
+  assert.equal((await photo()).title, 'Harbour')
+  assert.equal((await photo()).description, 'Sunrise')
+
+  await title.fill('Local title')
+  await other.locator('.editor-form input[name=title]').fill('New title')
+  await save(other)
+  await page.locator('.picture[aria-label="New title"]').waitFor()
+  const cancel = page.waitForEvent('dialog').then(dialog => dialog.dismiss())
+  await save(page)
+  await cancel
+  assert.equal((await photo()).title, 'New title')
+  assert.equal(await title.inputValue(), 'Local title')
+  assert.ok(await page.locator('.editor-form .primary').isEnabled())
+})

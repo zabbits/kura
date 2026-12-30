@@ -1,6 +1,6 @@
 use std::{fs::File, ops::Deref, sync::Arc};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use sqlx::SqlitePool;
 use tokio::sync::{Mutex, Notify, broadcast};
 
@@ -28,13 +28,14 @@ fn id() -> String {
 struct App(Arc<Inner>);
 struct Inner {
     cfg: Config,
+    oidc: ArcSwapOption<auth::oidc::Provider>,
     limits: auth::Limits,
     _lock: File,
     db: SqlitePool,
     snapshot: ArcSwap<Snapshot>,
-    writer: Mutex<()>,
+    writer: Mutex<snapshot::Writer>,
     credentials: Mutex<()>,
-    template: String,
+    template: [String; 2],
     work: Notify,
     updates: broadcast::Sender<&'static str>,
 }
@@ -71,29 +72,37 @@ pub async fn build(mut cfg: Config) -> anyhow::Result<Server> {
     let dashboard = cfg.web.join("dashboard");
     tokio::fs::metadata(dashboard.join("index.html"))
         .await
-        .context("Build the dashboard first with make web")?;
+        .context("Build the dashboard first with just web")?;
     let template = tokio::fs::read_to_string(gallery.join("index.html"))
         .await
-        .context("Build the gallery first with make web")?;
+        .context("Build the gallery first with just web")?;
+    let (before, after) = template
+        .split_once("/*KURA_MANIFEST*/")
+        .context("Missing gallery manifest placeholder")?;
     ensure!(
-        template.contains("window.__MANIFEST__=/*KURA_MANIFEST*/")
+        before.ends_with("window.__MANIFEST__=")
+            && !after.contains("/*KURA_MANIFEST*/")
             && template.contains("/*KURA_CONFIG*/"),
         "Incorrect Kura gallery template"
     );
+    let template = [before.to_owned(), after.to_owned()];
     processor::check_exiftool(&cfg).await?;
     let db = config::database(&cfg.data).await?;
+    let oidc = auth::oidc::load(&cfg, &db).await?;
+    auth::prepare_login(&cfg, &db, oidc.as_ref()).await?;
     auth::setup_secret(&mut cfg, &db).await?;
     let store = config::get(&db, "storage").await?;
     let source = Arc::new(storage::Source::open(&cfg, store).await?);
     let snapshot = ArcSwap::from_pointee(Snapshot::load(&db, source).await?);
     let app = App(Arc::new(Inner {
         cfg,
+        oidc: ArcSwapOption::from(oidc.map(Arc::new)),
         db,
         _lock: lock,
         snapshot,
         template,
         limits: auth::Limits::default(),
-        writer: Mutex::new(()),
+        writer: Mutex::default(),
         credentials: Mutex::new(()),
         work: Notify::new(),
         updates: broadcast::channel(64).0,
@@ -116,8 +125,7 @@ pub async fn build(mut cfg: Config) -> anyhow::Result<Server> {
             header::CONTENT_SECURITY_POLICY,
             "default-src 'self'; img-src 'self' blob: data: https:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'".parse::<header::HeaderValue>()?,
         ));
-    let web = gallery::routes()
-        .merge(api)
+    let web = api
         .merge(studio)
         .nest_service("/static/web/assets", ServeDir::new(gallery.join("assets")))
         .nest_service("/static/web/vendor", ServeDir::new(gallery.join("vendor")))
@@ -133,6 +141,7 @@ pub async fn build(mut cfg: Config) -> anyhow::Result<Server> {
         )
         .layer(CompressionLayer::new());
     let router = web
+        .merge(gallery::routes())
         .merge(media::routes())
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,

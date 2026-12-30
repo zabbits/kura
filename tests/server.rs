@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -10,7 +11,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
-use kura::config::Config;
+use kura::config::{Config, OidcConfig};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -36,6 +37,8 @@ fn config(root: &Path) -> Config {
         web,
         max_bytes: 24 * 1024 * 1024,
         github: None,
+        oidc: None,
+        password_login: None,
         setup: Some(TOKEN.into()),
         exiftool: exiftool(),
     }
@@ -214,17 +217,34 @@ impl Site {
         String::from_utf8(html).unwrap()
     }
 
-    async fn manifest(&self) -> Value {
-        let html = self.page("/").await;
-        let raw = html
-            .split_once("window.__MANIFEST__=")
-            .unwrap()
-            .1
-            .split_once(";</script>")
-            .unwrap()
-            .0;
-        serde_json::from_str(raw).unwrap()
+    async fn compressed_page(&self, path: &str) -> String {
+        let (headers, bytes) = self
+            .request("GET", path, &[("accept-encoding", "br, gzip")], vec![], 200)
+            .await;
+        assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(headers[header::VARY], "accept-encoding");
+        let mut html = String::new();
+        flate2::read::GzDecoder::new(bytes.as_slice())
+            .read_to_string(&mut html)
+            .unwrap();
+        html
     }
+
+    async fn manifest(&self) -> Value {
+        parse_manifest(&self.page("/").await)
+    }
+}
+
+fn parse_manifest(html: &str) -> Value {
+    let raw = html
+        .split_once("window.__MANIFEST__=")
+        .unwrap()
+        .1
+        .split_once(";</script>")
+        .unwrap()
+        .0;
+    serde_json::from_str(raw).unwrap()
 }
 
 fn credentials() -> Value {
@@ -265,7 +285,11 @@ fn image_bytes(root: &Path, metadata: bool) -> Vec<u8> {
 #[tokio::test]
 async fn private_setup_and_sessions() {
     let mut site = Site::new().await;
-    assert_eq!(site.get("/api/admin/session").await["setup"], true);
+    let state = site.get("/api/admin/session").await;
+    assert_eq!(state["setup"], true);
+    assert_eq!(state["passwordLogin"], true);
+    assert!(state["oidc"].is_null());
+    site.data("POST", "/api/admin/oidc", json!({}), 404).await;
     assert_eq!(site.page("/platform/").await, "studio");
     assert!(site.manifest().await["data"].as_array().unwrap().is_empty());
     site.request("GET", "/api/admin/photos", &[], vec![], 401)
@@ -284,6 +308,13 @@ async fn private_setup_and_sessions() {
     bad["token"] = "wrong".into();
     site.data("POST", "/api/admin/setup", bad, 400).await;
     site.sign_in(true).await;
+    site.data(
+        "POST",
+        "/api/admin/password-login",
+        json!({"enabled": false}),
+        403,
+    )
+    .await;
     site.data("POST", "/api/admin/setup", credentials(), 409)
         .await;
     assert_eq!(site.get("/api/admin/session").await["owner"], true);
@@ -316,16 +347,196 @@ async fn private_setup_and_sessions() {
     .await;
 }
 
+fn oidc(issuer: &str) -> OidcConfig {
+    OidcConfig {
+        enabled: true,
+        name: "Pocket ID".into(),
+        issuer: issuer.into(),
+        client_id: "kura-client".into(),
+        client_secret: Some("local-test-secret".into()),
+        subject: Some("owner-subject".into()),
+    }
+}
+
+#[tokio::test]
+async fn oidc_settings_are_private_and_apply_without_restarting() {
+    let mut site = Site::new().await;
+    let path = "/api/admin/settings/oidc";
+    let mut edit = json!({
+        "enabled": true, "name": "Pocket ID", "issuer": "https://id.example.org",
+        "clientId": "gallery", "clientSecret": "private-test-secret"
+    });
+    site.data("PUT", path, edit.clone(), 401).await;
+    site.sign_in(true).await;
+    let initial = site.get("/api/admin/settings").await;
+    assert_eq!(initial["oidc"]["enabled"], false);
+    assert_eq!(initial["oidc"]["managed"], false);
+    assert_eq!(
+        initial["oidc"]["callbackUrl"],
+        format!("{ORIGIN}/api/admin/oidc/callback")
+    );
+    let mut invalid = edit.clone();
+    invalid["issuer"] = "http://id.example.org".into();
+    assert_eq!(
+        site.data("PUT", path, invalid, 400).await["error"],
+        "invalid_oidc"
+    );
+    assert!(site.get("/api/admin/session").await["oidc"].is_null());
+
+    site.data("PUT", path, edit.clone(), 204).await;
+    let status = site.get("/api/admin/session").await;
+    assert_eq!(status["oidc"], "Pocket ID");
+    assert!(!status.to_string().contains("id.example.org"));
+    assert!(!status.to_string().contains("private-test-secret"));
+    let settings = site.get("/api/admin/settings").await;
+    assert!(!settings.to_string().contains("private-test-secret"));
+    assert!(settings["oidc"].get("clientSecret").is_none());
+    assert_eq!(settings["oidc"]["hasSecret"], true);
+    assert!(settings["oidc"]["subject"].is_null());
+
+    edit["clientSecret"] = "".into();
+    edit["issuer"] = "https://new-id.example.org".into();
+    assert_eq!(
+        site.data("PUT", path, edit.clone(), 400).await["error"],
+        "oidc_secret_required"
+    );
+    edit["issuer"] = "https://id.example.org".into();
+    edit["enabled"] = false.into();
+    site.data("PUT", path, edit.clone(), 204).await;
+    assert!(site.get("/api/admin/session").await["oidc"].is_null());
+    assert_eq!(
+        site.get("/api/admin/settings").await["oidc"]["hasSecret"],
+        true
+    );
+    site.data("POST", "/api/admin/oidc", json!({}), 404).await;
+    edit["enabled"] = true.into();
+    edit["publicClient"] = true.into();
+    site.data("PUT", path, edit, 204).await;
+    assert_eq!(
+        site.get("/api/admin/settings").await["oidc"]["hasSecret"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn environment_oidc_settings_override_the_dashboard_and_keep_the_owner_pinned() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(root.path());
+    cfg.oidc = Some(oidc("https://id.example.org"));
+    let mut site = Site::with_config(root, cfg).await;
+    site.sign_in(true).await;
+    let settings = site.get("/api/admin/settings").await;
+    assert_eq!(settings["oidc"]["managed"], true);
+    assert_eq!(settings["oidc"]["subject"], "owner-subject");
+    assert!(!settings.to_string().contains("local-test-secret"));
+    let edit = json!({
+        "enabled": false, "name": "Pocket ID", "issuer": "https://id.example.org",
+        "clientId": "kura-client"
+    });
+    assert_eq!(
+        site.data("PUT", "/api/admin/settings/oidc", edit, 403)
+            .await["error"],
+        "oidc_managed"
+    );
+}
+
+#[tokio::test]
+async fn owner_login_policy_requires_an_available_method_and_secure_endpoints() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(root.path());
+    cfg.password_login = Some(false);
+    assert!(
+        kura::build(cfg)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("No owner login")
+    );
+    for issuer in [
+        "http://id.example.org",
+        "https://id.example.org?invalid",
+        "https://user@id.example.org",
+    ] {
+        let mut cfg = config(root.path());
+        cfg.oidc = Some(oidc(issuer));
+        assert!(
+            kura::build(cfg)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("KURA_OIDC_ISSUER")
+        );
+    }
+    let mut cfg = config(root.path());
+    cfg.origin = "http://photos.example.org".into();
+    cfg.oidc = Some(oidc("https://id.example.org"));
+    assert!(
+        kura::build(cfg)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("KURA_ORIGIN")
+    );
+}
+
+#[tokio::test]
+async fn oidc_only_blocks_password_setup_and_requires_the_private_token_before_discovery() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(root.path());
+    cfg.oidc = Some(oidc("https://id.example.invalid"));
+    cfg.password_login = Some(false);
+    let site = Site::with_config(root, cfg).await;
+    let status = site.get("/api/admin/session").await;
+    assert_eq!(status["oidc"], "Pocket ID");
+    assert_eq!(status["passwordLogin"], false);
+    assert_eq!(status["setup"], true);
+    for private in [
+        "kura-client",
+        "local-test-secret",
+        "owner-subject",
+        "id.example.invalid",
+    ] {
+        assert!(!status.to_string().contains(private));
+    }
+    for path in ["/api/admin/login", "/api/admin/setup"] {
+        let result = site.data("POST", path, credentials(), 403).await;
+        assert_eq!(result["error"], "password_disabled");
+    }
+    let mut body = credentials();
+    body["token"] = "wrong".into();
+    for input in [json!({}), json!({"setup":body})] {
+        let result = site.data("POST", "/api/admin/oidc", input, 400).await;
+        assert_eq!(result["error"], "bad_token");
+    }
+    let (headers, _) = site
+        .request(
+            "GET",
+            "/api/admin/oidc/callback?state=unused&code=unused",
+            &[],
+            vec![],
+            303,
+        )
+        .await;
+    assert_eq!(headers[header::LOCATION], "/platform/?oidc=expired");
+    assert!(!headers.contains_key(header::SET_COOKIE));
+    assert_eq!(site.get("/api/admin/session").await["setup"], true);
+}
+
 #[tokio::test]
 async fn gallery_sign_in_uses_the_configured_origin() {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(root.path());
     cfg.github = Some(("test-client".into(), "test-secret".into()));
+    cfg.oidc = Some(oidc("https://id.example.invalid"));
     let mut site = Site::with_config(root, cfg).await;
     site.sign_in(true).await;
     site.cookie.clear();
 
     let providers = site.get("/api/auth/social/providers").await;
+    assert_eq!(providers["providers"].as_array().unwrap().len(), 1);
     let provider = &providers["providers"][0];
     assert_eq!(provider["id"], "github");
     let callback = provider["callbackPath"].as_str().unwrap();
@@ -366,6 +577,81 @@ async fn gallery_sign_in_uses_the_configured_origin() {
         401,
     )
     .await;
+}
+
+#[tokio::test]
+async fn homepage_variants_follow_site_changes_and_publications() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let owner = site.compressed_page("/").await;
+    assert_eq!(owner, site.page("/").await);
+    assert!(owner.contains(r#""useCloud":true"#));
+    let cookie = std::mem::take(&mut site.cookie);
+    let (a, b) = tokio::join!(site.compressed_page("/"), site.compressed_page("/"));
+    assert_eq!(a, b);
+    assert!(a.contains(r#""useCloud":false"#));
+    assert_eq!(a, site.page("/").await);
+    let (headers, plain) = site
+        .request("GET", "/", &[("accept-encoding", "gzip;q=0")], vec![], 200)
+        .await;
+    assert!(!headers.contains_key(header::CONTENT_ENCODING));
+    assert_eq!(plain, a.as_bytes());
+    let (headers, body) = site.request("HEAD", "/", &[], vec![], 200).await;
+    assert_eq!(headers[header::CONTENT_LENGTH], plain.len().to_string());
+    assert!(body.is_empty());
+    site.cookie = cookie;
+    assert_eq!(owner, site.compressed_page("/").await);
+
+    let mut settings = site.get("/api/admin/settings").await;
+    settings["site"]["title"] = "New & bright".into();
+    settings["site"]["comments"] = false.into();
+    site.data("PUT", "/api/admin/settings", settings["site"].take(), 204)
+        .await;
+    let home = site.compressed_page("/").await;
+    assert!(home.contains("New &amp; bright"));
+    assert!(home.contains(r#""useCloud":false"#));
+    let bytes = image_bytes(site.root.path(), false);
+    let job = site.upload("", &[("bay.jpg", &bytes)], 202).await;
+    site.task(job, true).await;
+    let manifest = site.manifest().await;
+    let id = manifest["data"][0]["id"].as_str().unwrap();
+    assert!(site.compressed_page("/").await.contains(id));
+    let title = r#"Night & <sky> \u003c"#;
+    site.data(
+        "PATCH",
+        &format!("{STUDIO}photos/{id}"),
+        json!({"title":title,"description":"one\u{2028}two\u{2029}","tags":[]}),
+        204,
+    )
+    .await;
+    assert_eq!(site.manifest().await["data"][0]["title"], title);
+    let updated = site.compressed_page("/").await;
+    assert_eq!(updated, site.page("/").await);
+    assert!(updated.contains(r#"one\u2028two\u2029"#));
+    let viewer = site.page("/manifest").await;
+    assert_eq!(site.compressed_page("/manifest").await, viewer);
+    let displayed = parse_manifest(&viewer);
+    assert_eq!(
+        displayed["data"][0]["title"],
+        r#"Night &amp; &lt;sky&gt; \u003c"#
+    );
+    let detail = format!("/photos/{id}");
+    let html = site.page(&detail).await;
+    assert!(html.contains("Night &amp; &lt;sky&gt;"));
+    assert_eq!(site.compressed_page(&detail).await, html);
+    assert!(!site.page("/map").await.contains("&lt;sky&gt;"));
+    site.batch("remove", id).await;
+    assert!(!site.compressed_page("/").await.contains(id));
+    site.batch("restore", id).await;
+    assert!(site.compressed_page("/").await.contains(id));
+    site.data(
+        "PUT",
+        "/api/admin/storage",
+        json!({"driver":"local","prefix":"other"}),
+        204,
+    )
+    .await;
+    assert!(!site.compressed_page("/").await.contains(id));
 }
 
 #[tokio::test]
@@ -415,6 +701,12 @@ async fn publish_and_serve_afilmory_contract() {
     site.request("GET", source, &[("range", "bytes=99999999-")], vec![], 416)
         .await;
     let thumb = p["thumbnailUrl"].as_str().unwrap();
+    let cache_dir = |url: &str| {
+        site.root
+            .path()
+            .join("data/cache")
+            .join(url.split_once("?v=").unwrap().1)
+    };
     let (headers, preview) = site.request("GET", thumb, &[], vec![], 200).await;
     let resized = image::load_from_memory(&preview).unwrap();
     assert_eq!((resized.width(), resized.height()), (120, 224));
@@ -459,6 +751,9 @@ async fn publish_and_serve_afilmory_contract() {
     assert_eq!(updated["data"][0]["title"], "</script><img src=x>");
     assert_eq!(updated["data"][0]["tags"], json!(["First", "Next"]));
     assert_ne!(updated["data"][0]["thumbnailUrl"], thumb);
+    let replacement = cache_dir(updated["data"][0]["thumbnailUrl"].as_str().unwrap());
+    assert!(!cache_dir(thumb).exists());
+    assert!(replacement.join("thumb.jpg").is_file());
     assert_eq!(site.sync().await["total"], 0);
     site.batch("remove", id).await;
     site.request("GET", source, &[], vec![], 404).await;
@@ -476,6 +771,7 @@ async fn publish_and_serve_afilmory_contract() {
     assert_eq!(site.manifest().await["data"][0]["id"], id);
     site.batch("remove", id).await;
     site.task(site.batch("delete", id).await, true).await;
+    assert!(!replacement.exists());
     assert!(
         !site
             .root
@@ -484,6 +780,112 @@ async fn publish_and_serve_afilmory_contract() {
             .exists()
     );
     assert!(site.manifest().await["data"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pagination_batch_edits_and_snapshot_reload_agree() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let bytes = image_bytes(site.root.path(), true);
+    let job = site.upload("", &[("seed.jpg", &bytes)], 202).await;
+    site.task(job, true).await;
+
+    // Fill more than one SQL batch without decoding hundreds of identical
+    // images. The dates and insertion times intentionally tie.
+    let db = kura::config::database(&site.root.path().join("data"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<130)
+         INSERT INTO photos(id,source,key,stamp,item,created_at,views)
+         SELECT printf('%032x',n),source,printf('image-%03d.jpg',n),stamp,
+            json_set(item,'$.id',printf('%032x',n),'$.s3Key',printf('image-%03d.jpg',n)),
+            created_at,n FROM photos CROSS JOIN seq WHERE key='seed.jpg'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let reload = json!({"driver":"local"});
+    site.data("PUT", "/api/admin/storage", reload.clone(), 204)
+        .await;
+    let ids: Vec<_> = (1..=130).map(|n| format!("{n:032x}")).collect();
+    let first = site.get("/api/admin/photos?sort=taken&limit=100").await;
+    assert_eq!(first["more"], true);
+    assert_eq!(first["items"][0]["id"], ids[129]);
+    let last = site
+        .get("/api/admin/photos?sort=taken&limit=100&offset=100")
+        .await;
+    assert_eq!(last["more"], false);
+    assert_eq!(last["items"][0]["id"], ids[29]);
+    assert_eq!(last["items"].as_array().unwrap().len(), 31);
+    assert_eq!(
+        site.get("/api/admin/photos?sort=name&limit=1").await["items"][0]["id"],
+        ids[0]
+    );
+    assert_eq!(
+        site.get("/api/admin/photos?sort=views&limit=1").await["items"][0]["views"],
+        130
+    );
+
+    let edit = json!({"title":"Winter wind","description":"Lakeside","tags":["Blue"]});
+    site.data("PATCH", &format!("{STUDIO}photos/{}", ids[0]), edit, 204)
+        .await;
+    let batch = "/api/admin/photos/batch";
+    site.data(
+        "POST",
+        batch,
+        json!({"action":"addTags","ids":ids,"tags":["Sun","Sun","湖"]}),
+        200,
+    )
+    .await;
+    site.data(
+        "POST",
+        batch,
+        json!({"action":"removeTags","ids":ids,"tags":["Sun"]}),
+        200,
+    )
+    .await;
+    let filtered = site
+        .get("/api/admin/photos?search=LAKESIDE&tag=Blue&camera=X100VI&lens=23mm")
+        .await;
+    assert_eq!(filtered["items"][0]["title"], "Winter wind");
+    assert_eq!(filtered["items"][0]["tags"], json!(["Blue", "湖"]));
+    assert_eq!(
+        site.get("/api/admin/photos?search=wind").await["items"][0]["id"],
+        ids[0]
+    );
+    let before = site.manifest().await;
+    let photos = before["data"].as_array().unwrap();
+    assert_eq!(photos[0]["id"], ids[129]);
+    assert_eq!(photos[0]["tags"], json!(["Light", "湖"]));
+    assert_eq!(photos[129]["tags"], json!(["Blue", "湖"]));
+    let summary = site.get("/api/admin/summary").await;
+    assert_eq!(summary["visible"], 131);
+    assert_eq!(summary["size"], bytes.len() * 131);
+    assert_eq!(summary["tags"], json!(["Blue", "Color", "Light", "湖"]));
+    assert_eq!(summary["cameras"], json!(["X100VI"]));
+    assert_eq!(summary["lenses"], json!(["23mm"]));
+    assert_eq!(summary["views"], 130 * 131 / 2);
+
+    site.data(
+        "POST",
+        batch,
+        json!({"action":"remove","ids":[ids[0],"unknown"]}),
+        404,
+    )
+    .await;
+    assert_eq!(site.manifest().await, before);
+    site.batch("remove", &ids[0]).await;
+    let summary = site.get("/api/admin/summary").await;
+    assert_eq!(summary["visible"], 130);
+    assert_eq!(summary["removed"], 1);
+    assert_eq!(summary["size"], bytes.len() * 130);
+    assert_eq!(summary["tags"], json!(["Color", "Light", "湖"]));
+    let incremental = site.manifest().await;
+    site.data("PUT", "/api/admin/storage", reload, 204).await;
+    assert_eq!(site.manifest().await, incremental);
+    assert_eq!(site.get("/api/admin/summary").await, summary);
 }
 
 #[tokio::test]
@@ -676,6 +1078,39 @@ async fn sync_tracks_changes_without_overwriting_and_isolates_libraries() {
 }
 
 #[tokio::test]
+async fn sync_preserves_order_and_skips_failed_preparations() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let bytes = image_bytes(site.root.path(), false);
+    let photos = site.root.path().join("photos");
+    fs::write(photos.join("2025-04-01_a.jpg"), &bytes).unwrap();
+    let broken = photos.join("2025-04-01_b.jpg");
+    fs::write(&broken, b"not a jpeg").unwrap();
+    fs::write(photos.join("2025-04-01_c.jpg"), &bytes).unwrap();
+    let job = site.data("POST", "/api/admin/sync", Value::Null, 200).await;
+    let failure = site.task(job, false).await;
+    assert_eq!(failure["done"], 3);
+    assert_eq!(failure["failed"], 1);
+    assert!(
+        failure["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("2025-04-01_b.jpg")
+    );
+    let before = site.manifest().await;
+    assert_eq!(before["data"].as_array().unwrap().len(), 2);
+    assert_eq!(before["data"][0]["s3Key"], "2025-04-01_c.jpg");
+    assert_eq!(before["data"][1]["s3Key"], "2025-04-01_a.jpg");
+
+    fs::write(&broken, &bytes).unwrap();
+    assert_eq!(site.sync().await["total"], 1);
+    let after = site.manifest().await;
+    assert_eq!(after["data"][0]["s3Key"], "2025-04-01_b.jpg");
+    assert_eq!(after["data"][1], before["data"][0]);
+    assert_eq!(after["data"][2], before["data"][1]);
+}
+
+#[tokio::test]
 async fn interrupted_job_survives_restart() {
     let mut site = Site::new().await;
     site.sign_in(true).await;
@@ -834,6 +1269,8 @@ async fn failed_batch_retries_only_unfinished_photos() {
     let staging = site.root.path().join("data/staging").join(id);
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 1);
     let before = site.manifest().await;
+    assert_eq!(before["data"][0]["s3Key"], "three.jpg");
+    assert_eq!(before["data"][1]["s3Key"], "one.jpg");
     let untouched = &before["data"][0];
     site.data(
         "PATCH",
@@ -945,6 +1382,10 @@ async fn rechecks_local_prefix_when_the_directory_changes() {
     let path = site.root.path().join("photos/nested");
     let moved = site.root.path().join("moved");
     fs::rename(&path, &moved).unwrap();
+    let missing_mount = site.data("POST", "/api/admin/sync", Value::Null, 200).await;
+    site.task(missing_mount, false).await;
+    assert_eq!(site.manifest().await, manifest);
+
     std::os::unix::fs::symlink(&moved, &path).unwrap();
     site.request(
         "GET",

@@ -16,7 +16,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -26,6 +26,8 @@ use crate::{
     error::{Error, Result},
     id,
 };
+
+pub mod oidc;
 
 const SESSION_AGE: i64 = 30 * 24 * 3600;
 const SESSION: &str = "kura_session";
@@ -42,6 +44,53 @@ pub async fn initialized(db: &SqlitePool) -> sqlx::Result<bool> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM people WHERE id='owner')")
         .fetch_one(db)
         .await
+}
+
+async fn password_allowed(cfg: &Config, db: &SqlitePool) -> sqlx::Result<bool> {
+    if let Some(enabled) = cfg.password_login {
+        return Ok(enabled);
+    }
+    Ok(crate::config::get::<Option<bool>>(db, "password_login")
+        .await?
+        .unwrap_or(true))
+}
+
+pub async fn prepare_login(
+    cfg: &Config,
+    db: &SqlitePool,
+    oidc: Option<&oidc::Provider>,
+) -> anyhow::Result<()> {
+    let allowed = password_allowed(cfg, db).await?;
+    let password_missing: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM people WHERE id='owner' AND password IS NULL)",
+    )
+    .fetch_one(db)
+    .await?;
+    anyhow::ensure!(
+        oidc.is_some() || (allowed && !password_missing),
+        "No owner login available. Restore the OIDC configuration or enable an existing password with KURA_PASSWORD_LOGIN=true"
+    );
+    let binding = match oidc {
+        Some(provider) => provider.current_binding(db).await?,
+        None => None,
+    };
+    // A change of login policy must also apply to existing sessions.
+    sqlx::query(
+        "DELETE FROM sessions WHERE user_id='owner' AND
+         ((oidc_binding IS NULL AND NOT ?) OR (oidc_binding IS NOT NULL AND oidc_binding IS NOT ?))",
+    )
+    .bind(allowed && !password_missing)
+    .bind(binding)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn require_password(app: &App) -> Result<()> {
+    if !password_allowed(&app.cfg, &app.db).await? {
+        return Err(Error(StatusCode::FORBIDDEN, "password_disabled"));
+    }
+    Ok(())
 }
 
 pub async fn setup_secret(cfg: &mut Config, db: &SqlitePool) -> anyhow::Result<()> {
@@ -101,6 +150,9 @@ pub async fn protect(State(app): State<App>, req: Request, next: Next) -> Result
             "/api/admin/login"
             | "/api/admin/setup"
             | "/api/admin/password"
+            | "/api/admin/password-login"
+            | "/api/admin/settings/oidc"
+            | "/api/admin/oidc"
             | "/api/auth/social" => (1, 15),
             "/api/comments" => (2, 30),
             _ => (3, 600),
@@ -148,30 +200,45 @@ fn cookie(app: &App, key: &str, value: &str, age: i64) -> String {
     format!("{key}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={age}{secure}")
 }
 
-async fn session_cookie(app: &App, user: &str) -> Result<String> {
+async fn session_cookie(app: &App, user: &str, binding: Option<&str>) -> Result<String> {
+    let mut db = app.db.acquire().await?;
+    issue_session(app, &mut db, user, binding).await
+}
+
+async fn issue_session(
+    app: &App,
+    db: &mut SqliteConnection,
+    user: &str,
+    binding: Option<&str>,
+) -> Result<String> {
     let raw = token();
     sqlx::query("DELETE FROM sessions WHERE expires_at<=unixepoch()")
-        .execute(&app.db)
+        .execute(&mut *db)
         .await?;
-    sqlx::query("INSERT INTO sessions VALUES(?,?,unixepoch()+?)")
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,expires_at,oidc_binding) VALUES(?,?,unixepoch()+?,?)")
         .bind(hash(&raw))
         .bind(user)
         .bind(SESSION_AGE)
-        .execute(&app.db)
+        .bind(binding)
+        .execute(db)
         .await?;
     Ok(cookie(app, SESSION, &raw, SESSION_AGE))
 }
 
-pub async fn viewer(app: &App, headers: &HeaderMap) -> Result<Option<String>> {
+async fn identity(app: &App, headers: &HeaderMap) -> Result<Option<(String, Option<String>)>> {
     let Some(token) = read_cookie(headers, SESSION) else {
         return Ok(None);
     };
-    Ok(sqlx::query_scalar(
-        "SELECT user_id FROM sessions WHERE token_hash=? AND expires_at>unixepoch()",
+    Ok(sqlx::query_as(
+        "SELECT user_id,oidc_binding FROM sessions WHERE token_hash=? AND expires_at>unixepoch()",
     )
     .bind(hash(token))
     .fetch_optional(&app.db)
     .await?)
+}
+
+pub async fn viewer(app: &App, headers: &HeaderMap) -> Result<Option<String>> {
+    Ok(identity(app, headers).await?.map(|(id, _)| id))
 }
 
 pub async fn owner(State(app): State<App>, req: Request, next: Next) -> Result<Response> {
@@ -182,28 +249,51 @@ pub async fn owner(State(app): State<App>, req: Request, next: Next) -> Result<R
 }
 
 async fn status(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
-    let owner = viewer(&app, &headers).await?.as_deref() == Some("owner");
-    let email: Option<String> = if owner {
-        sqlx::query_scalar("SELECT name FROM people WHERE id='owner'")
+    let (user, binding) = identity(&app, &headers).await?.unwrap_or_default();
+    let via_oidc = binding.is_some();
+    let owner = user == "owner";
+    let account: Option<(String, bool)> =
+        sqlx::query_as("SELECT name,password IS NOT NULL FROM people WHERE id='owner'")
             .fetch_optional(&app.db)
-            .await?
-    } else {
-        None
-    };
-    Ok(Json(
-        json!({"setup":!initialized(&app.db).await?,"owner":owner,"email":email,"maxBytes":app.cfg.max_bytes,"github":app.cfg.github.is_some()}),
-    ))
+            .await?;
+    let setup = account.is_none();
+    let has_password = account.as_ref().is_some_and(|(_, has)| *has);
+    let allowed = password_allowed(&app.cfg, &app.db).await?;
+    Ok(Json(json!({
+        "setup": setup, "owner": owner, "email": account.filter(|_| owner).map(|(email, _)| email),
+        "maxBytes": app.cfg.max_bytes, "github": app.cfg.github.is_some(),
+        "oidc": app.oidc.load().as_ref().map(|provider| &provider.name),
+        "oidcSession": owner && via_oidc,
+        "passwordLogin": allowed && (setup || has_password),
+        "passwordManaged": owner && app.cfg.password_login.is_some(),
+        "canSetPassword": owner && via_oidc && allowed && !has_password,
+    })))
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Credentials {
     email: String,
     password: String,
-    #[serde(default)]
+}
+
+#[derive(Deserialize)]
+struct Setup {
     token: String,
-    #[serde(default)]
     title: String,
+    email: String,
+}
+
+#[derive(Deserialize)]
+struct PasswordSetup {
+    #[serde(flatten)]
+    setup: Setup,
+    password: String,
+}
+
+struct NewOwner {
+    email: String,
+    site: Site,
+    password: Option<String>,
 }
 
 async fn encode(password: String) -> Result<String> {
@@ -221,10 +311,11 @@ async fn encode(password: String) -> Result<String> {
 }
 
 async fn verify(db: &SqlitePool, email: Option<String>, password: String) -> Result<()> {
-    let Some((name, encoded)): Option<(String, String)> =
-        sqlx::query_as("SELECT name,password FROM people WHERE id='owner'")
-            .fetch_optional(db)
-            .await?
+    let Some((name, encoded)): Option<(String, String)> = sqlx::query_as(
+        "SELECT name,password FROM people WHERE id='owner' AND password IS NOT NULL",
+    )
+    .fetch_optional(db)
+    .await?
     else {
         return Err(Error::AUTH);
     };
@@ -246,20 +337,11 @@ async fn verify(db: &SqlitePool, email: Option<String>, password: String) -> Res
     Ok(())
 }
 
-async fn success(app: &App) -> Result<Response> {
-    Ok((
-        [(header::SET_COOKIE, session_cookie(app, "owner").await?)],
-        Json(json!({"ok":true})),
-    )
-        .into_response())
+fn success(session: String) -> Response {
+    ([(header::SET_COOKIE, session)], Json(json!({"ok":true}))).into_response()
 }
 
-async fn setup(State(app): State<App>, Json(body): Json<Credentials>) -> Result<Response> {
-    let _credentials = app.credentials.lock().await;
-    let _lock = app.writer.lock().await;
-    if initialized(&app.db).await? {
-        return Err(Error::conflict("already_set_up"));
-    }
+fn validate_setup(app: &App, body: Setup) -> Result<NewOwner> {
     if app.cfg.setup.as_deref() != Some(hash(body.token.trim()).as_str()) {
         return Err(Error::input("bad_token"));
     }
@@ -279,40 +361,98 @@ async fn setup(State(app): State<App>, Json(body): Json<Credentials>) -> Result<
     {
         return Err(Error::input("invalid_form"));
     }
-    let password = encode(body.password).await?;
+    Ok(NewOwner {
+        email,
+        site,
+        password: None,
+    })
+}
+
+// Callers hold the credentials lock. Commit the first verified identity,
+// optional gallery setup and the actual sign-in together.
+async fn owner_session(
+    app: &App,
+    setup: Option<NewOwner>,
+    oidc: Option<(&oidc::Provider, &str)>,
+) -> Result<String> {
+    let writer = if setup.is_some() {
+        if initialized(&app.db).await? {
+            return Err(Error::conflict("already_set_up"));
+        }
+        Some(app.writer.lock().await)
+    } else {
+        None
+    };
     let mut tx = app.db.begin().await?;
-    sqlx::query("INSERT INTO people(id,name,password) VALUES('owner',?,?)")
-        .bind(email)
-        .bind(password)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO settings VALUES('site',?)")
-        .bind(sqlx::types::Json(site))
-        .execute(&mut *tx)
-        .await?;
+    let binding = match oidc {
+        Some((provider, subject)) => Some(provider.bind_owner(&mut tx, subject).await?),
+        None => None,
+    };
+    if let Some(owner) = &setup {
+        sqlx::query("INSERT INTO people(id,name,password) VALUES('owner',?,?)")
+            .bind(&owner.email)
+            .bind(&owner.password)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO settings VALUES('site',?)")
+            .bind(sqlx::types::Json(&owner.site))
+            .execute(&mut *tx)
+            .await?;
+    }
+    let session = issue_session(app, &mut tx, "owner", binding.as_deref()).await?;
     tx.commit().await?;
-    let _ = tokio::fs::remove_file(app.cfg.data.join("setup-token")).await;
-    app.refresh().await?;
-    success(&app).await
+    if let Some((owner, writer)) = setup.zip(writer) {
+        writer.set_site(app, owner.site);
+        let _ = tokio::fs::remove_file(app.cfg.data.join("setup-token")).await;
+    }
+    Ok(session)
+}
+
+async fn setup(State(app): State<App>, Json(body): Json<PasswordSetup>) -> Result<Response> {
+    let _credentials = app.credentials.lock().await;
+    require_password(&app).await?;
+    if initialized(&app.db).await? {
+        return Err(Error::conflict("already_set_up"));
+    }
+    let mut owner = validate_setup(&app, body.setup)?;
+    owner.password = Some(encode(body.password).await?);
+    Ok(success(owner_session(&app, Some(owner), None).await?))
 }
 
 async fn login(State(app): State<App>, Json(body): Json<Credentials>) -> Result<Response> {
     // Bound Argon2 memory and serialize session creation with password changes.
     let _credentials = app.credentials.lock().await;
+    require_password(&app).await?;
     verify(&app.db, Some(body.email), body.password).await?;
-    success(&app).await
+    Ok(success(session_cookie(&app, "owner", None).await?))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
+    #[serde(default)]
     old_password: String,
     password: String,
 }
 
-pub async fn password(State(app): State<App>, Json(body): Json<Change>) -> Result<Response> {
+pub async fn password(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<Change>,
+) -> Result<Response> {
     let _credentials = app.credentials.lock().await;
-    verify(&app.db, None, body.old_password).await?;
+    require_password(&app).await?;
+    let (user, binding) = identity(&app, &headers).await?.ok_or(Error::AUTH)?;
+    if user != "owner" {
+        return Err(Error::AUTH);
+    }
+    let has_password: bool =
+        sqlx::query_scalar("SELECT password IS NOT NULL FROM people WHERE id='owner'")
+            .fetch_one(&app.db)
+            .await?;
+    if has_password || binding.is_none() {
+        verify(&app.db, None, body.old_password).await?;
+    }
     let password = encode(body.password).await?;
     let mut tx = app.db.begin().await?;
     sqlx::query("UPDATE people SET password=? WHERE id='owner'")
@@ -322,8 +462,41 @@ pub async fn password(State(app): State<App>, Json(body): Json<Change>) -> Resul
     sqlx::query("DELETE FROM sessions WHERE user_id='owner'")
         .execute(&mut *tx)
         .await?;
+    let session = issue_session(&app, &mut tx, "owner", binding.as_deref()).await?;
     tx.commit().await?;
-    success(&app).await
+    Ok(success(session))
+}
+
+#[derive(Deserialize)]
+pub struct PasswordLogin {
+    enabled: bool,
+}
+
+pub async fn password_login(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordLogin>,
+) -> Result<Json<Value>> {
+    let _credentials = app.credentials.lock().await;
+    if app.cfg.password_login.is_some() {
+        return Err(Error(StatusCode::FORBIDDEN, "password_managed"));
+    }
+    // Require an actual OIDC sign-in before relying on it for future access.
+    if !matches!(identity(&app, &headers).await?, Some((id, Some(_))) if id == "owner") {
+        return Err(Error(StatusCode::FORBIDDEN, "oidc_required"));
+    }
+    let mut tx = app.db.begin().await?;
+    if !body.enabled {
+        sqlx::query("DELETE FROM sessions WHERE user_id='owner' AND oidc_binding IS NULL")
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("INSERT INTO settings VALUES('password_login',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(sqlx::types::Json(body.enabled))
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    app.signal("session");
+    Ok(Json(json!({"ok":true})))
 }
 
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
@@ -496,7 +669,10 @@ async fn callback(
     .execute(&app.db)
     .await?;
     let mut response = Redirect::to(&target).into_response();
-    for value in [cookie(&app, OAUTH, "", 0), session_cookie(&app, &id).await?] {
+    for value in [
+        cookie(&app, OAUTH, "", 0),
+        session_cookie(&app, &id, None).await?,
+    ] {
         response
             .headers_mut()
             .append(header::SET_COOKIE, value.parse().unwrap());
@@ -509,6 +685,8 @@ pub fn routes() -> Router<App> {
         .route("/api/admin/session", get(status))
         .route("/api/admin/setup", post(setup))
         .route("/api/admin/login", post(login))
+        .route("/api/admin/oidc", post(oidc::start))
+        .route(oidc::CALLBACK, get(oidc::callback))
         .route("/api/auth/session", get(session))
         .route("/api/auth/sign-out", post(logout))
         .route("/api/auth/social/providers", get(providers))

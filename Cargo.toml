@@ -13,6 +13,7 @@ arc-swap = "1"
 argon2 = "0.6"
 axum = { version = "0.8", features = ["multipart"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+flate2 = "1"
 futures-util = "0.3"
 heifer = { version = "1.12", default-features = false, features = ["avif", "heic", "png", "tiff", "unci-compression", "webp"] }
 heifer-tiff = "1.0"
@@ -22,6 +23,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 # Reuse image's color management for embedded RGB profiles.
 moxcms = { version = "0.8", features = ["in_place"] }
 opendal = { version = "0.60", features = ["services-fs", "services-s3"] }
+openidconnect = { version = "4.1", default-features = false }
 png = "0.18"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form"] }

@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, ensure};
 use futures_util::TryStreamExt;
-use opendal::{Metadata, Operator, services};
+use opendal::{Metadata, MetadataBuilder, Operator, services};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -119,25 +119,11 @@ pub fn extension(key: &str) -> String {
 }
 
 pub fn is_image(key: &str) -> bool {
-    matches!(
-        extension(key).as_str(),
-        "jpg"
-            | "jpeg"
-            | "png"
-            | "avif"
-            | "heic"
-            | "heif"
-            | "hif"
-            | "webp"
-            | "tif"
-            | "tiff"
-            | "gif"
-            | "bmp"
-    )
+    mime(key).starts_with("image/")
 }
 
 pub fn is_video(key: &str) -> bool {
-    matches!(extension(key).as_str(), "mov" | "mp4")
+    mime(key).starts_with("video/")
 }
 
 pub fn mime(key: &str) -> &'static str {
@@ -164,21 +150,58 @@ pub struct Source {
     local: Option<PathBuf>,
 }
 
-async fn check_path(root: &Path, key: &str) -> anyhow::Result<()> {
+fn check_components(root: &Path, relative: &Path) -> anyhow::Result<()> {
     ensure!(
-        !fs::symlink_metadata(root).await?.is_symlink(),
+        !std::fs::symlink_metadata(root)?.is_symlink(),
         "Symbolic links aren't supported"
     );
     let mut path = root.to_owned();
-    for segment in key.split('/') {
+    for segment in relative {
         path.push(segment);
-        match fs::symlink_metadata(&path).await {
+        match std::fs::symlink_metadata(&path) {
             Ok(m) => ensure!(!m.is_symlink(), "Symbolic links aren't supported"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => return Err(e.into()),
         }
     }
     Ok(())
+}
+
+async fn check_path(root: &Path, key: &str) -> anyhow::Result<()> {
+    let root = root.to_owned();
+    let relative = PathBuf::from(key);
+    tokio::task::spawn_blocking(move || check_components(&root, &relative)).await?
+}
+
+// A local walk needs one non-following metadata lookup per file. Do the walk
+// on a blocking thread rather than dispatching several tasks for each entry.
+fn local_inventory(root: &Path, prefix: &Path) -> anyhow::Result<BTreeMap<String, Metadata>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![String::new()];
+    while let Some(dir) = dirs.pop() {
+        let relative = prefix.join(&dir);
+        check_components(root, &relative)?;
+        for entry in std::fs::read_dir(root.join(relative))? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let key = format!("{dir}{name}");
+            if !safe_key(&key) {
+                continue;
+            }
+            // DirEntry::metadata does not follow symlinks, even to directories.
+            let file = entry.metadata()?;
+            if file.is_dir() {
+                dirs.push(format!("{key}/"));
+            } else if file.is_file() && (is_image(&key) || is_video(&key)) {
+                let mut meta = MetadataBuilder::file(file.len());
+                meta.last_modified(file.modified()?.try_into()?);
+                files.insert(key, meta.build());
+            }
+        }
+    }
+    Ok(files)
 }
 
 impl Source {
@@ -261,42 +284,24 @@ impl Source {
     }
 
     pub async fn inventory(&self) -> anyhow::Result<BTreeMap<String, Metadata>> {
+        if let Some(root) = &self.local {
+            let root = root.clone();
+            let prefix = PathBuf::from(&self.config.prefix);
+            return tokio::task::spawn_blocking(move || local_inventory(&root, &prefix)).await?;
+        }
         let mut files = BTreeMap::new();
-        let mut dirs = vec![String::new()];
-        while let Some(dir) = dirs.pop() {
-            self.check_local(&dir).await?;
-            let mut list = self
-                .op
-                .lister_with(&dir)
-                .recursive(self.local.is_none())
-                .await?;
-            while let Some(item) = list.try_next().await? {
-                let key = item.path().trim_end_matches('/');
-                // OpenDAL also lists the directory itself. Descend only into children.
-                if !key.starts_with(&dir) || !safe_key(key) {
-                    continue;
-                }
-                if let Some(root) = &self.local {
-                    let metadata =
-                        fs::symlink_metadata(root.join(&self.config.prefix).join(key)).await?;
-                    if metadata.is_dir() {
-                        dirs.push(format!("{key}/"));
-                        continue;
-                    }
-                    if !metadata.is_file() {
-                        continue;
-                    }
-                }
-                if !item.metadata().is_dir() && (is_image(key) || is_video(key)) {
-                    let meta = if self.local.is_some() || item.metadata().last_modified().is_none()
-                    {
-                        self.op.stat(key).await?
-                    } else {
-                        item.metadata().clone()
-                    };
-                    files.insert(key.to_string(), meta);
-                }
+        let mut list = self.op.lister_with("").recursive(true).await?;
+        while let Some(item) = list.try_next().await? {
+            let key = item.path();
+            if item.metadata().is_dir() || !safe_key(key) || !(is_image(key) || is_video(key)) {
+                continue;
             }
+            let meta = if item.metadata().last_modified().is_none() {
+                self.op.stat(key).await?
+            } else {
+                item.metadata().clone()
+            };
+            files.insert(key.to_string(), meta);
         }
         Ok(files)
     }
@@ -322,24 +327,26 @@ impl Source {
         digest: &str,
     ) -> anyhow::Result<bool> {
         self.guard(key).await?;
-        if self.op.exists(key).await? {
-            // A retry can find a successfully written object from an interrupted job.
-            ensure!(
-                self.op.stat(key).await?.content_length() == fs::metadata(path).await?.len(),
-                "File already exists"
-            );
-            let mut stream = self.op.reader(key).await?.into_bytes_stream(..).await?;
-            let mut hasher = Sha256::new();
-            while let Some(chunk) = stream.try_next().await? {
-                hasher.update(chunk);
-            }
-            ensure!(
-                hex::encode(hasher.finalize()) == digest,
-                "File already exists"
-            );
-            return Ok(true);
+        let existing = match self.op.stat(key).await {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        // A retry can find a successfully written object from an interrupted job.
+        ensure!(
+            existing.content_length() == fs::metadata(path).await?.len(),
+            "File already exists"
+        );
+        let mut stream = self.op.reader(key).await?.into_bytes_stream(..).await?;
+        let mut hasher = Sha256::new();
+        while let Some(chunk) = stream.try_next().await? {
+            hasher.update(chunk);
         }
-        Ok(false)
+        ensure!(
+            hex::encode(hasher.finalize()) == digest,
+            "File already exists"
+        );
+        Ok(true)
     }
 
     pub async fn put_new(&self, key: &str, path: &Path, digest: &str) -> anyhow::Result<()> {

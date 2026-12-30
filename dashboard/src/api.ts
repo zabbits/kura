@@ -53,6 +53,10 @@ export async function api<T = void>(path: string, method = 'GET', data?: unknown
   }
   return response.status === 204 ? (undefined as T) : ((await response.json()) as T)
 }
+export async function startOidc(options: { setup?: Record<string, FormDataEntryValue>, fromAccount?: boolean }) {
+  const { url } = await api<{ url: string }>('oidc', 'POST', options)
+  window.location.assign(url)
+}
 export function useSession() {
   return useQuery({ queryKey: ['session'], queryFn: () => api<Session>('session') })
 }
@@ -74,21 +78,23 @@ export function active(job: Job) {
 }
 
 export function update(domain = 'all') {
+  const keys = []
+  if (domain === 'session') {
+    keys.push('session')
+  }
   if (['library', 'settings', 'all'].includes(domain)) {
-    void invalidate('photos')
+    keys.push('photos')
   }
   if (['library', 'comments', 'all'].includes(domain)) {
-    void invalidate('summary')
+    keys.push('summary', 'comments')
   }
-  if (['library', 'comments', 'all'].includes(domain)) {
-    void invalidate('comments')
-  }
-  if (['settings', 'all'].includes(domain)) {
-    void invalidate('settings')
+  if (['settings', 'oidc', 'all'].includes(domain)) {
+    keys.push('settings')
   }
   if (['jobs', 'all'].includes(domain)) {
-    void invalidate('jobs')
+    keys.push('jobs')
   }
+  return Promise.all(keys.map(invalidate))
 }
 export function useEvents() {
   const [online, setOnline] = useState(true)
