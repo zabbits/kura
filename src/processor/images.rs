@@ -1,9 +1,12 @@
 //! Decode the primary image once. Only the thumbnail-sized pixels are needed by
 //! the gallery placeholder, tone analysis and sharing card.
+mod rows;
+
 use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Write},
     path::Path,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -74,17 +77,7 @@ fn jpeg(reader: BufReader<File>, edge: u32) -> Result<Decoded> {
     };
     let mut pixels = RgbImage::from_raw(w as u32, h as u32, decoder.decode()?)
         .context("Invalid JPEG pixel buffer")?;
-    // A preview has no embedded profile. Convert wide-gamut RGB photos to
-    // sRGB before stripping metadata, tolerating absent or broken profiles.
-    if let Some(icc) = decoder.icc_profile()
-        && let Ok(source) = ColorProfile::new_from_slice(&icc)
-        && source.color_space == DataColorSpace::Rgb
-        && let Ok(transform) = source.create_in_place_transform_8bit(
-            Layout::Rgb,
-            &ColorProfile::new_srgb(),
-            TransformOptions::default(),
-        )
-    {
+    if let Some(transform) = to_srgb(decoder.icc_profile().as_deref(), Layout::Rgb) {
         transform.transform(pixels.as_mut())?;
     }
     Ok(Decoded {
@@ -92,6 +85,24 @@ fn jpeg(reader: BufReader<File>, edge: u32) -> Result<Decoded> {
         height,
         pixels: pixels.into(),
     })
+}
+
+type ColorTransform = Arc<dyn moxcms::InPlaceTransformExecutor<u8> + Send + Sync>;
+
+// A preview has no embedded profile. Convert wide-gamut RGB photos to sRGB
+// before stripping metadata, tolerating absent or broken profiles.
+fn to_srgb(profile: Option<&[u8]>, layout: Layout) -> Option<ColorTransform> {
+    let source = ColorProfile::new_from_slice(profile?).ok()?;
+    if source.color_space != DataColorSpace::Rgb {
+        return None;
+    }
+    source
+        .create_in_place_transform_8bit(
+            layout,
+            &ColorProfile::new_srgb(),
+            TransformOptions::default(),
+        )
+        .ok()
 }
 
 fn primary(file: &Path, ext: &str, edge: u32) -> Result<Decoded> {
@@ -169,37 +180,84 @@ fn raster(reader: BufReader<File>, ext: &str) -> Result<Decoded> {
 
 // JPEG has no alpha. Composite onto black before filtering to keep otherwise
 // invisible colours from bleeding into the edges of transparent images.
+fn over_black(&[r, g, b, a]: &[u8; 4]) -> [u8; 3] {
+    if a == 255 {
+        [r, g, b]
+    } else {
+        [r, g, b].map(|v| ((u16::from(v) * u16::from(a) + 127) / 255) as u8)
+    }
+}
+
 fn flatten(pixels: DynamicImage) -> DynamicImage {
     if !pixels.color().has_alpha() {
         return pixels;
     }
     let mut rgba = pixels.into_rgba8();
     for pixel in rgba.pixels_mut() {
-        let alpha = u16::from(pixel[3]);
-        if alpha < 255 {
-            for v in &mut pixel.0[..3] {
-                *v = ((u16::from(*v) * alpha + 127) / 255) as u8;
-            }
-            pixel[3] = 255;
+        if pixel[3] != 255 {
+            let [r, g, b] = over_black(&pixel.0);
+            pixel.0 = [r, g, b, 255];
         }
     }
     DynamicImage::ImageRgba8(rgba)
 }
 
+fn fit(width: u32, height: u32, edge: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= edge {
+        return (width, height);
+    }
+    let scaled = |n: u32| ((n * edge + longest / 2) / longest).max(1);
+    (scaled(width), scaled(height))
+}
+
+// image's Lanczos pass allocates an RGBA32F buffer spanning the input width
+// and output height. Split along an axis with an exact 2:1 ratio so each
+// strip samples the same pixel centres as a single resize, even after rounding
+// the other dimension.
+fn resize_preview(pixels: &DynamicImage, w: u32, h: u32) -> Result<DynamicImage> {
+    use image::{GenericImage, GenericImageView, imageops};
+
+    const STRIP: u32 = 128;
+    let (rgb, across, length) = match pixels.as_rgb8() {
+        Some(rgb) if rgb.width() == 2 * w && w > STRIP => (rgb, true, w),
+        Some(rgb) if rgb.height() == 2 * h && h > STRIP => (rgb, false, h),
+        _ => return Ok(pixels.resize_exact(w, h, FilterType::Lanczos3)),
+    };
+    let mut output = RgbImage::new(w, h);
+    for offset in (0..length).step_by(STRIP as usize) {
+        let end = (offset + STRIP).min(length);
+        // Lanczos3 needs three neighbouring output pixels on either side.
+        // Include the overlap in the filter, then discard it when copying.
+        let start = offset.saturating_sub(3);
+        let span = (end + 3).min(length) - start;
+        if across {
+            let input = rgb.view(2 * start, 0, 2 * span, rgb.height());
+            let tile = imageops::resize(&*input, span, h, FilterType::Lanczos3);
+            output.copy_from(&*tile.view(offset - start, 0, end - offset, h), offset, 0)?;
+        } else {
+            let input = rgb.view(0, 2 * start, rgb.width(), 2 * span);
+            let tile = imageops::resize(&*input, w, span, FilterType::Lanczos3);
+            output.copy_from(&*tile.view(0, offset - start, w, end - offset), 0, offset)?;
+        }
+    }
+    Ok(output.into())
+}
+
 fn thumbnail(file: &Path, ext: &str, orientation: u8, edge: u32) -> Result<Decoded> {
     let mut image = match ext {
         "jpg" | "jpeg" => jpeg(BufReader::new(File::open(file)?), edge)?,
+        "png" => rows::png(file, edge)?,
+        "tif" | "tiff" => rows::tiff(file, ext, edge)?,
         "bmp" | "gif" => raster(BufReader::new(File::open(file)?), ext)?,
         _ => primary(file, ext, edge)?,
     };
     let mut pixels = flatten(image.pixels);
-    let longest = image.width.max(image.height);
-    if longest > edge {
+    if image.width.max(image.height) > edge {
         // Use the original aspect ratio even when the decoder rounded its output.
-        let scaled = |n: u32| ((n * edge + longest / 2) / longest).max(1);
-        let (w, h) = (scaled(image.width), scaled(image.height));
+        let (w, h) = fit(image.width, image.height, edge);
         if (pixels.width(), pixels.height()) != (w, h) {
-            pixels = pixels.resize_exact(w, h, FilterType::Lanczos3);
+            pixels = resize_preview(&pixels, w, h)?;
         }
     }
     // HEIF and AVIF have already applied their crop, rotation and mirror
@@ -311,6 +369,31 @@ fn analyze(image: &DynamicImage) -> (String, Value) {
 mod tests {
     use super::*;
     use image::{GenericImageView, ImageEncoder, Rgb};
+
+    #[test]
+    fn strip_resize_matches_one_pass_at_seams_and_partial_strips() {
+        // Include both axes, a one-pixel final strip and a non-2:1 resize.
+        for (width, height, w, h) in [
+            (514, 301, 257, 150),
+            (299, 514, 150, 257),
+            (770, 770, 385, 385),
+            (768, 1, 384, 1),
+            (1, 516, 1, 258),
+            (355, 373, 300, 315),
+        ] {
+            let pixels = RgbImage::from_fn(width, height, |x, y| {
+                Rgb([(x * 13 + y * 5) as u8, (x * y) as u8, ((y * 57) ^ x) as u8])
+            });
+            let image = DynamicImage::ImageRgb8(pixels);
+            let expected = image.resize_exact(w, h, FilterType::Lanczos3);
+            let actual = resize_preview(&image, w, h).unwrap();
+            assert_eq!(actual.dimensions(), (w, h));
+            assert!(
+                actual.as_bytes() == expected.as_bytes(),
+                "{width} x {height}"
+            );
+        }
+    }
 
     #[test]
     fn scaled_jpeg_keeps_original_geometry_and_applies_exif_after_resizing() {

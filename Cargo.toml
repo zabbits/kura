@@ -15,12 +15,14 @@ axum = { version = "0.8", features = ["multipart"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 futures-util = "0.3"
 heifer = { version = "1.12", default-features = false, features = ["avif", "heic", "png", "tiff", "unci-compression", "webp"] }
+heifer-tiff = "1.0"
 hex = "0.4"
 http-range-header = "0.4"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg"] }
-# Reuse image's color management for embedded JPEG profiles.
+# Reuse image's color management for embedded RGB profiles.
 moxcms = { version = "0.8", features = ["in_place"] }
 opendal = { version = "0.60", features = ["services-fs", "services-s3"] }
+png = "0.18"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form"] }
 serde = { version = "1", features = ["derive"] }
