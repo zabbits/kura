@@ -2,7 +2,7 @@ import type { FormEvent, ReactNode } from 'react'
 import { useRef, useState } from 'react'
 
 import { api, invalidate, notify, report, sendTask, startOidc, update } from './api'
-import { canLeave, markChanged, useEdits, useSave } from './draft'
+import { leaveDraft, markChanged, useEdits, useSave } from './draft'
 import { t } from './i18n'
 import type { OidcSettings, Session, Settings, Site, StorageConfig } from './types'
 import type { Question } from './ui'
@@ -77,7 +77,7 @@ function siteFields(site: Site) {
     ...site,
     thumbSize: String(site.thumbSize),
     quality: String(site.quality),
-    scanMinutes: String(site.scanMinutes),
+    scanMinutes: site.scanMinutes ? String(site.scanMinutes) : null,
   }
 }
 
@@ -86,7 +86,7 @@ function useSite(site: Site) {
   async function save() {
     // Both panels share a full-object PUT. Include other tabs' latest changes.
     const latest = await api<Settings>('settings')
-    const fields = merge(siteFields(latest.site))
+    const fields = await merge(siteFields(latest.site))
     if (!fields) {
       return
     }
@@ -94,7 +94,7 @@ function useSite(site: Site) {
       ...fields,
       thumbSize: Number(fields.thumbSize),
       quality: Number(fields.quality),
-      scanMinutes: Number(fields.scanMinutes),
+      scanMinutes: Number(fields.scanMinutes ?? 0),
     })
     await update('settings')
     reset()
@@ -339,44 +339,120 @@ function Storage({ settings, ask }: { settings: Settings, ask: Ask }) {
   )
 }
 
+function ProcessingField({ name, label, unit, min, max, value, change }: {
+  name: 'size' | 'quality' | 'scan'
+  label: string
+  unit: string
+  min: number
+  max: number
+  value: string
+  change: (value: string) => void
+}) {
+  const bounded = Math.min(max, Math.max(min, Number(value)))
+  const id = `process-${name}`
+  const onChange = (event: React.ChangeEvent<HTMLInputElement>) => change(event.target.value)
+  return (
+    <div className="process-field">
+      <label htmlFor={id}>{label}</label>
+      {name !== 'scan' && (
+        <input
+          type="range"
+          aria-label={label}
+          aria-valuetext={`${bounded} ${unit}`}
+          min={min}
+          max={max}
+          value={bounded}
+          onChange={onChange}
+          style={{ backgroundSize: `${(bounded - min) * 100 / (max - min)}% 4px, 100% 4px` }}
+        />
+      )}
+      <div className="process-number">
+        <input
+          type="number"
+          inputMode="numeric"
+          required
+          id={id}
+          name={name}
+          min={min}
+          max={max}
+          value={value}
+          onChange={onChange}
+          aria-describedby={`${id}-unit`}
+        />
+        <span id={`${id}-unit`}>{unit}</span>
+      </div>
+    </div>
+  )
+}
+
 function Processing({ site, ask }: { site: Site, ask: Ask }) {
   const { draft, edit, save } = useSite(site)
-  function bind(key: 'thumbSize' | 'quality' | 'scanMinutes') {
-    return {
-      value: draft[key],
-      onChange: (event: React.ChangeEvent<HTMLInputElement>) => edit(key, event.target.value),
+  const lastIntervalRef = useRef('60')
+  function toggleSync(enabled: boolean) {
+    if (!enabled && draft.scanMinutes && Number(draft.scanMinutes) > 0) {
+      lastIntervalRef.current = draft.scanMinutes
     }
+    edit('scanMinutes', enabled ? lastIntervalRef.current : null)
+  }
+  function rebuild() {
+    ask({
+      title: t('process.rebuild'),
+      body: t('grid.rebuildHelp'),
+      action: t('grid.rebuild'),
+      run: () => sendTask('photos/batch', { action: 'rebuild', ids: [] }),
+    })
   }
   return (
-    <>
-      <Form submit={save}>
-        <h2>{t('process.section')}</h2>
-        <div className="pair">
-          <Field label={t('process.size')}>
-            <input type="number" required min={320} max={2560} name="size" {...bind('thumbSize')} />
-          </Field>
-          <Field label={t('process.quality')}>
-            <input type="number" required min={40} max={100} name="quality" {...bind('quality')} />
-          </Field>
-        </div>
-        <p className="help">{t('process.help')}</p>
-        <Field label={t('process.interval')} hint={t('process.manual')}>
-          <input type="number" min={0} max={10080} required name="scan" {...bind('scanMinutes')} />
-        </Field>
-      </Form>
-      <Button
-        icon="refresh-2"
-        onClick={() =>
-          ask({
-            title: t('process.rebuild'),
-            body: t('grid.rebuildHelp'),
-            action: t('grid.rebuild'),
-            run: () => sendTask('photos/batch', { action: 'rebuild', ids: [] }),
-          })}
-      >
-        {t('process.rebuild')}
-      </Button>
-    </>
+    <Form
+      submit={save}
+      actions={(
+        <Button className="reprocess" icon="refresh-2" onClick={rebuild}>
+          {t('process.rebuildAction')}
+        </Button>
+      )}
+    >
+      <section className="processing">
+        <h2>{t('process.thumbnails')}</h2>
+        <p>{t('process.help')}</p>
+        <ProcessingField
+          name="size"
+          label={t('process.size')}
+          unit="px"
+          min={320}
+          max={2560}
+          value={draft.thumbSize}
+          change={value => edit('thumbSize', value)}
+        />
+        <ProcessingField
+          name="quality"
+          label={t('process.quality')}
+          unit="%"
+          min={40}
+          max={100}
+          value={draft.quality}
+          change={value => edit('quality', value)}
+        />
+      </section>
+      <section className="processing">
+        <Toggle
+          title={t('process.sync')}
+          hint={t('process.syncHelp')}
+          checked={draft.scanMinutes !== null}
+          change={toggleSync}
+        />
+        {draft.scanMinutes !== null && (
+          <ProcessingField
+            name="scan"
+            label={t('process.interval')}
+            unit={t('process.minutes')}
+            min={1}
+            max={10080}
+            value={draft.scanMinutes}
+            change={value => edit('scanMinutes', value)}
+          />
+        )}
+      </section>
+    </Form>
   )
 }
 
@@ -451,7 +527,7 @@ function OidcForm({ config, locked, close }: { config: OidcSettings, locked: boo
   return (
     <Form
       submit={save}
-      actions={<Button onClick={() => canLeave() && close()}>{t('common.cancel')}</Button>}
+      actions={<Button onClick={() => leaveDraft(close)}>{t('common.cancel')}</Button>}
     >
       <h2>{t('oidc.configure')}</h2>
       <Toggle
@@ -523,9 +599,6 @@ function Account({ session, config, ask }: { session: Session, config: OidcSetti
     return <OidcForm config={config} locked={!passwordLogin} close={() => setEditing(false)} />
   }
   async function signIn() {
-    if (!canLeave()) {
-      return
-    }
     setBusy(true)
     try {
       await startOidc({ fromAccount: true })
@@ -573,7 +646,7 @@ function Account({ session, config, ask }: { session: Session, config: OidcSetti
       <section className="preferences oidc-settings">
         <div className="oidc-heading">
           <h2>{t('oidc.section')}</h2>
-          {!config.managed && <Button onClick={() => canLeave() && setEditing(true)}>{t('oidc.configure')}</Button>}
+          {!config.managed && <Button onClick={() => leaveDraft(() => setEditing(true))}>{t('oidc.configure')}</Button>}
         </div>
         {config.issuer
           ? (
@@ -588,7 +661,7 @@ function Account({ session, config, ask }: { session: Session, config: OidcSetti
         {oidc && !config.subject && <p className="oidc-warning">{t('oidc.first')}</p>}
         {oidc && !oidcSession && (
           <div>
-            <Button kind="primary" busy={busy} onClick={() => void signIn()}>
+            <Button kind="primary" busy={busy} onClick={() => leaveDraft(() => void signIn())}>
               {config.subject ? t('login.oidc').replace('{provider}', () => oidc) : t('oidc.bind')}
             </Button>
           </div>

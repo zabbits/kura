@@ -5,6 +5,7 @@ import type { ButtonHTMLAttributes, PropsWithChildren, ReactNode } from 'react'
 import { useState } from 'react'
 
 import { report, useNote } from './api'
+import { leaveDraft } from './draft'
 import { switchLocale, t } from './i18n'
 import type { IconName } from './icons'
 
@@ -22,15 +23,10 @@ export function SymbolIcon({ name, size = 18 }: { name: IconName, size?: number 
   )
 }
 export const Brand = () => (
-  <div className="brand">
-    <img alt="" src="/platform/kura.svg" width="30" height="30" />
-    Kura
-  </div>
+  <img className="brand" src="/platform/kura-signature.svg" width="480" height="188" alt="Kura" />
 )
 export const Language = () => (
-  <Button icon="translate" onClick={switchLocale} kind="quiet">
-    {t('nav.language')}
-  </Button>
+  <Tool icon="translate" label={t('nav.language')} onClick={() => leaveDraft(switchLocale)} />
 )
 
 type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
@@ -139,24 +135,30 @@ export function Modal({
     </Dialog.Root>
   )
 }
-export type Question = { title: string, body: string, action: string, danger?: boolean, run: () => Promise<void> }
-export function Confirmation({ question, close }: { question: Question, close: () => void }) {
+type Prompt = { title: string, body: string, action: string, danger?: boolean, cancel?: string }
+export type Question = Prompt & { run: () => Promise<void> }
+export function Confirmation({ question, close }: { question: Prompt | Question, close: (accepted: boolean) => void }) {
   const [busy, setBusy] = useState(false)
+  const cancel = () => close(false)
   return (
-    <Modal close={close} title={question.title} locked={busy} variant="confirmation">
-      <p>{question.body}</p>
+    <Modal close={cancel} title={question.title} locked={busy} variant="confirmation">
+      <Dialog.Description>{question.body}</Dialog.Description>
       <div className="modal-actions">
-        <Button kind="quiet" onClick={close} disabled={busy}>
-          {t('common.cancel')}
+        <Button kind="quiet" onClick={cancel} disabled={busy} autoFocus>
+          {question.cancel ?? t('common.cancel')}
         </Button>
         <Button
           kind={question.danger ? 'danger' : 'primary'}
           busy={busy}
           onClick={async () => {
+            if (!('run' in question)) {
+              close(true)
+              return
+            }
             setBusy(true)
             try {
               await question.run()
-              close()
+              close(true)
             }
             catch (e) {
               report(e)

@@ -4,8 +4,30 @@ import { create } from 'zustand'
 import { notify, report } from './api'
 import { t } from './i18n'
 
+type DraftPrompt = {
+  kind: 'discard' | 'overwrite'
+  respond: (accepted: boolean) => void
+}
+
 // A photo editor or a single settings tab owns the active draft.
-const useDraft = create(() => ({ changed: false, saving: false }))
+const useDraft = create<{ changed: boolean, saving: boolean, prompt?: DraftPrompt }>(() => ({
+  changed: false,
+  saving: false,
+}))
+
+export function useDraftPrompt() {
+  return useDraft(s => s.prompt)
+}
+
+function confirmDraft(kind: DraftPrompt['kind']) {
+  return new Promise<boolean>((resolve) => {
+    function respond(accepted: boolean) {
+      useDraft.setState({ prompt: undefined })
+      resolve(accepted)
+    }
+    useDraft.setState({ prompt: { kind, respond } })
+  })
+}
 
 export function markChanged(changed = true) {
   useDraft.setState({ changed })
@@ -49,11 +71,10 @@ export function useEdits<T extends object>(source: T) {
     setChanges(next)
     markChanged(Object.keys(next).length > 0)
   }
-  function merge(latest = source) {
+  async function merge(latest = source) {
     const keys = Object.keys(changes) as (keyof T)[]
     const conflict = keys.some(key => latest[key] !== original[key] && latest[key] !== changes[key])
-    // eslint-disable-next-line no-alert -- Match the existing synchronous unsaved draft prompt.
-    if (conflict && !window.confirm(t('common.overwrite'))) {
+    if (conflict && !await confirmDraft('overwrite')) {
       return
     }
     return { ...latest, ...changes }
@@ -66,20 +87,31 @@ export function useEdits<T extends object>(source: T) {
   return { draft: { ...source, ...changes }, changed: Object.keys(changes).length > 0, edit, merge, reset }
 }
 
-export function canLeave() {
-  if (useDraft.getState().saving) {
+export function hasDraft() {
+  const { changed, saving } = useDraft.getState()
+  return changed || saving
+}
+
+// Unedited forms and controlled inputs must still update synchronously.
+export function leaveDraft(proceed: () => void) {
+  const { changed, saving, prompt } = useDraft.getState()
+  if (prompt) {
+    return
+  }
+  if (saving) {
     notify(t('common.saving'))
-    return false
+    return
   }
-  if (!useDraft.getState().changed) {
-    return true
+  if (!changed) {
+    proceed()
+    return
   }
-  // eslint-disable-next-line no-alert -- The hashchange handler needs a synchronous leave decision.
-  if (!window.confirm(t('photo.unsaved'))) {
-    return false
-  }
-  markChanged(false)
-  return true
+  void confirmDraft('discard').then((accepted) => {
+    if (accepted) {
+      markChanged(false)
+      proceed()
+    }
+  })
 }
 
 export function useUnloadWarning() {
@@ -89,8 +121,10 @@ export function useUnloadWarning() {
       return
     }
     function warn(event: BeforeUnloadEvent) {
-      event.preventDefault()
-      event.returnValue = true
+      if (hasDraft()) {
+        event.preventDefault()
+        event.returnValue = true
+      }
     }
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)

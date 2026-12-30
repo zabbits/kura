@@ -4,7 +4,7 @@ import type { FormEvent, MouseEvent, ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { api, notify, report, sendTask, update } from './api'
-import { canLeave, useEdits, useSave } from './draft'
+import { leaveDraft, useEdits, useSave } from './draft'
 import { bytes, date, t, tags } from './i18n'
 import type { LibraryStatus, Photo, Photos, Summary } from './types'
 import type { Question } from './ui'
@@ -16,10 +16,10 @@ type Props = {
   tag: string
   clearTag: () => void
   summary: Summary
-  upload: () => void
-  sync: () => void
   ask: (q: Question) => void
 }
+type PhotoAction = 'remove' | 'restore' | 'delete' | 'rebuild'
+
 const defaults = { camera: '', lens: '', from: '', to: '', tag: '' }
 const perPage = 96
 const cellGap = 10
@@ -40,18 +40,12 @@ function Thumbnail({ item }: { item: Photo }) {
 function Editor({
   photo,
   close,
-  remove,
-  restore,
-  rebuild,
-  destroy,
+  act,
   mobile,
 }: {
   photo: Photo
   close: () => void
-  remove: () => void
-  restore: () => void
-  rebuild: () => void
-  destroy: () => void
+  act: (action: PhotoAction) => void
   mobile: boolean
 }) {
   const { busy, save } = useSave()
@@ -62,6 +56,12 @@ function Editor({
     description: photo.description,
     tags: photo.tags.join(', '),
   })
+  function run(action: PhotoAction) {
+    leaveDraft(() => {
+      reset()
+      act(action)
+    })
+  }
   function bind(key: keyof typeof draft) {
     return {
       value: draft[key],
@@ -71,12 +71,12 @@ function Editor({
   }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const fields = merge()
-    if (!fields) {
-      return
-    }
-    const names = fields.tags === photo.tags.join(', ') ? photo.tags : tags(fields.tags)
     void save(async () => {
+      const fields = await merge()
+      if (!fields) {
+        return
+      }
+      const names = fields.tags === photo.tags.join(', ') ? photo.tags : tags(fields.tags)
       await api(`photos/${photo.id}`, 'PATCH', { ...fields, tags: names })
       await update('library')
       reset()
@@ -180,21 +180,21 @@ function Editor({
       <div className="detail-actions">
         {visible && (
           <>
-            <Button icon="refresh-2" onClick={rebuild}>
+            <Button icon="refresh-2" onClick={() => run('rebuild')}>
               {t('grid.rebuild')}
             </Button>
-            <Button icon="archive" onClick={remove}>
+            <Button icon="archive" onClick={() => run('remove')}>
               {t('grid.hide')}
             </Button>
           </>
         )}
         {photo.status === 'removed' && (
-          <Button icon="restore" onClick={restore}>
+          <Button icon="restore" onClick={() => run('restore')}>
             {t('grid.restore')}
           </Button>
         )}
         {!visible && (
-          <Button kind="quiet" className="red" icon="delete-2" onClick={destroy}>
+          <Button kind="quiet" className="red" icon="delete-2" onClick={() => run('delete')}>
             {t('grid.destroy')}
           </Button>
         )}
@@ -293,7 +293,7 @@ function Filters({ short, close, children }: { short: boolean, close: () => void
   )
 }
 
-export function Library({ status, mobile, summary, tag, clearTag, ask, upload, sync }: Props) {
+export function Library({ status, mobile, summary, tag, clearTag, ask }: Props) {
   const [sort, setSort] = useState('added')
   const [search, setSearch] = useState('')
   const [query, setQuery] = useState('')
@@ -320,6 +320,7 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
   }, [photos.data])
   const current = list.find(p => p.id === editor)
   const count = Object.values(filters).filter(Boolean).length
+  const showTools = summary[status] > 0 || list.length > 0 || !!search || count > 0 || showFilters
   const selected = list.filter(p => picked.has(p.id)).map(p => p.id)
   const targetSize = mobile ? Math.min(size, short ? 130 : 140) : size
   const columns = Math.max(1, Math.floor((width + cellGap) / targetSize))
@@ -366,12 +367,11 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
     anchorRef.current = -1
     contentRef.current?.scrollTo(0, 0)
   }, [params])
-  function navigate(next = '') {
-    if (!canLeave()) {
-      return false
-    }
-    setEditor(next)
-    return true
+  function closeEditor(after?: () => void) {
+    leaveDraft(() => {
+      setEditor('')
+      after?.()
+    })
   }
   useEffect(() => {
     function escape(event: KeyboardEvent) {
@@ -379,7 +379,7 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
         return
       }
       if (editor) {
-        navigate()
+        closeEditor()
       }
       else {
         setPicked(new Set())
@@ -389,9 +389,6 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
     return () => window.removeEventListener('keydown', escape)
   }, [editor])
   function pick(event: MouseEvent, index: number) {
-    if (!navigate()) {
-      return
-    }
     const id = list[index].id
     const next = new Set(picked)
     if (event.shiftKey && anchorRef.current >= 0) {
@@ -405,8 +402,10 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
     else {
       next.add(id)
     }
-    anchorRef.current = index
-    setPicked(next)
+    closeEditor(() => {
+      anchorRef.current = index
+      setPicked(next)
+    })
   }
   function reset() {
     setFilters(defaults)
@@ -421,11 +420,8 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
     anchorRef.current = -1
     setEditor('')
   }
-  function act(action: 'remove' | 'restore' | 'delete' | 'rebuild') {
+  function act(action: PhotoAction) {
     const ids = editor ? [editor] : selected
-    if (editor && !canLeave()) {
-      return
-    }
     const run = async () => {
       if (action === 'delete' || action === 'rebuild') {
         await sendTask('photos/batch', { action, ids })
@@ -472,15 +468,7 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
     if (query || count) {
       return (
         <Empty icon="search" title={t('grid.none')}>
-          <Button
-            onClick={() => {
-              if (navigate()) {
-                reset()
-              }
-            }}
-          >
-            {t('common.reset')}
-          </Button>
+          <Button onClick={() => closeEditor(reset)}>{t('common.reset')}</Button>
         </Empty>
       )
     }
@@ -490,23 +478,12 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
     if (status === 'missing') {
       return <Empty icon="check-circle" title={t('grid.complete')} hint={t('grid.completeHelp')} />
     }
-    return (
-      <Empty icon="pic" title={t('grid.empty')} hint={t('grid.emptyHelp')}>
-        <div className="line">
-          <Button kind="primary" icon="upload" onClick={upload}>
-            {t('grid.upload')}
-          </Button>
-          <Button icon="refresh-2" onClick={sync}>
-            {t('grid.sync')}
-          </Button>
-        </div>
-      </Empty>
-    )
+    return <Empty icon="pic" title={t('grid.empty')} hint={t('grid.emptyHelp')} />
   }
   return (
     <div className="library">
       <section className="browser">
-        <div className="tools">
+        <div className="tools" hidden={!showTools}>
           <div className="search">
             <SymbolIcon name="search" size={17} />
             <input
@@ -514,11 +491,7 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
               aria-label={t('grid.search')}
               placeholder={t('grid.search')}
               value={search}
-              onChange={(e) => {
-                if (navigate()) {
-                  setSearch(e.target.value)
-                }
-              }}
+              onChange={({ target: { value } }) => closeEditor(() => setSearch(value))}
             />
           </div>
           <Button
@@ -538,11 +511,7 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
             <select
               aria-label={t('grid.sort')}
               value={sort}
-              onChange={(e) => {
-                if (navigate()) {
-                  setSort(e.target.value)
-                }
-              }}
+              onChange={({ target: { value } }) => closeEditor(() => setSort(value))}
             >
               <option value="added">{t('grid.added')}</option>
               <option value="taken">{t('grid.taken')}</option>
@@ -570,11 +539,9 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
             label={t('grid.pickAll')}
             icon="checkbox"
             aria-pressed={selected.length > 0 && selected.length === list.length}
-            onClick={() => {
-              if (navigate()) {
-                setPicked(new Set(selected.length === list.length ? [] : list.map(p => p.id)))
-              }
-            }}
+            onClick={() => closeEditor(() => {
+              setPicked(new Set(selected.length === list.length ? [] : list.map(p => p.id)))
+            })}
             disabled={!list.length}
           />
         </div>
@@ -584,11 +551,7 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
               <Field key={key} label={t(key === 'tag' ? 'grid.tag' : key === 'camera' ? 'grid.camera' : 'grid.lens')}>
                 <select
                   value={filters[key]}
-                  onChange={(e) => {
-                    if (navigate()) {
-                      setFilters({ ...filters, [key]: e.target.value })
-                    }
-                  }}
+                  onChange={({ target: { value } }) => closeEditor(() => setFilters({ ...filters, [key]: value }))}
                 >
                   <option value="">{t('grid.all')}</option>
                   {summary[key === 'tag' ? 'tags' : key === 'camera' ? 'cameras' : 'lenses'].map(option => (
@@ -602,22 +565,11 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
                 <input
                   type="date"
                   value={filters[key]}
-                  onChange={(e) => {
-                    if (navigate()) {
-                      setFilters({ ...filters, [key]: e.target.value })
-                    }
-                  }}
+                  onChange={({ target: { value } }) => closeEditor(() => setFilters({ ...filters, [key]: value }))}
                 />
               </Field>
             ))}
-            <Button
-              kind="quiet"
-              onClick={() => {
-                if (navigate()) {
-                  reset()
-                }
-              }}
-            >
+            <Button kind="quiet" onClick={() => closeEditor(reset)}>
               {t('common.reset')}
             </Button>
           </Filters>
@@ -688,7 +640,7 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
                                   pick(event, start + i)
                                 }
                                 else {
-                                  navigate(editor === p.id ? '' : p.id)
+                                  leaveDraft(() => setEditor(editor === p.id ? '' : p.id))
                                 }
                               }}
                             >
@@ -725,18 +677,7 @@ export function Library({ status, mobile, summary, tag, clearTag, ask, upload, s
           )}
         </div>
       </section>
-      {current && (
-        <Editor
-          key={current.id}
-          photo={current}
-          mobile={mobile}
-          close={() => navigate()}
-          remove={() => act('remove')}
-          restore={() => act('restore')}
-          rebuild={() => act('rebuild')}
-          destroy={() => act('delete')}
-        />
-      )}
+      {current && <Editor key={current.id} photo={current} mobile={mobile} close={() => closeEditor()} act={act} />}
       {batch && <TagsDialog ids={selected} close={() => setBatch(false)} finish={clear} />}
     </div>
   )

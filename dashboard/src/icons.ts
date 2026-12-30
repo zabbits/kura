@@ -11,8 +11,6 @@ export const iconNames = [
   'earth',
   'external-link',
   'exit',
-  'arrow-right',
-  'arrow-left',
   'arrow-right-up',
   'translate',
   'upload',

@@ -18,7 +18,7 @@ import {
   useSettings,
   useSummary,
 } from './api'
-import { canLeave, useUnloadWarning } from './draft'
+import { hasDraft, leaveDraft, useDraftPrompt, useUnloadWarning } from './draft'
 import { bytes, errorText, t } from './i18n'
 import type { IconName } from './icons'
 import { Library } from './Library'
@@ -78,46 +78,21 @@ function SignIn({ session }: { session: Session }) {
   return (
     <main className="login">
       <div className="login-top">
-        <Brand />
         <Language />
       </div>
       <div className="login-main">
-        <div className="aperture" aria-hidden>
-          <svg viewBox="-240 -240 480 480" fill="none" stroke="currentColor">
-            {Array.from({ length: 84 }, (_, i) => (
-              <rect
-                key={i}
-                x="-126"
-                y="-138"
-                width="252"
-                height="276"
-                rx="56"
-                transform={`rotate(${i * 1.08}) scale(${1.22 - i * 0.009})`}
-                strokeWidth={1.25}
-                opacity={0.3 + i / 130}
-              />
-            ))}
-            <circle r="29" fill="currentColor" />
-          </svg>
-        </div>
-        <form className="login-form" onSubmit={submit}>
-          <div className="login-title">
-            <h1>{t(setup ? 'login.start' : 'login.welcome')}</h1>
-            <p>{t(setup ? 'login.intro' : 'login.hint')}</p>
-          </div>
+        <Brand />
+        <form className="login-form" aria-label={t(setup ? 'login.start' : 'login.submit')} onSubmit={submit}>
+          {setup && (
+            <div className="login-title">
+              <h1>{t('login.start')}</h1>
+              <p>{t('login.intro')}</p>
+            </div>
+          )}
           {error && (
             <div role="alert" className="error-text">
               {error}
             </div>
-          )}
-          {!setup && oidc && password && (
-            <>
-              <Button busy={busy === 'oidc'} disabled={!!busy} onClick={() => void authenticate('oidc')}>
-                {oidcLabel}
-                <SymbolIcon name="arrow-right-up" />
-              </Button>
-              <div className="login-divider">{t('login.or')}</div>
-            </>
           )}
           {setup && (
             <>
@@ -156,18 +131,19 @@ function SignIn({ session }: { session: Session }) {
           )}
           <Button type="submit" kind="primary" busy={busy === (password ? 'password' : 'oidc')} disabled={!!busy}>
             {password ? t(setup ? 'login.create' : 'login.submit') : oidcLabel}
-            <SymbolIcon name={password ? 'arrow-right' : 'arrow-right-up'} />
           </Button>
+          {!setup && oidc && password && (
+            <>
+              <div className="login-divider">{t('login.or')}</div>
+              <Button busy={busy === 'oidc'} disabled={!!busy} onClick={() => void authenticate('oidc')}>
+                {oidcLabel}
+              </Button>
+            </>
+          )}
           {setup && oidc && passwordLogin && (
             <Button kind="quiet" disabled={!!busy} onClick={() => setCreateWithPassword(!createWithPassword)}>
               {password ? oidcLabel : t('login.passwordCreate')}
             </Button>
-          )}
-          {!setup && (
-            <a className="back-link" href="/">
-              <SymbolIcon name="arrow-left" size={16} />
-              {t('nav.gallery')}
-            </a>
           )}
         </form>
       </div>
@@ -191,6 +167,15 @@ function here(): Route {
   }
   return Object.hasOwn(pages, path) ? (path as Page) : 'visible'
 }
+
+function historyPosition(fallback: number): number {
+  const { history } = window
+  if (!Number.isInteger(history.state?.kuraPosition)) {
+    history.replaceState({ ...history.state, kuraPosition: fallback }, '')
+  }
+  return history.state.kuraPosition
+}
+
 function Studio({ session }: { session: Session }) {
   const [route, setRoute] = useState(here)
   const [page, panel = 'gallery'] = route.split('/') as [Page, Panel?]
@@ -213,6 +198,7 @@ function Studio({ session }: { session: Session }) {
   }, [])
   const [upload, setUpload] = useState<File[] | null>(null)
   const [question, setQuestion] = useState<Question>()
+  const prompt = useDraftPrompt()
   const [dragging, setDragging] = useState(false)
   const [filter, setFilter] = useState('')
   const { data: settings, error: settingsError } = useSettings()
@@ -225,12 +211,19 @@ function Studio({ session }: { session: Session }) {
   useUnloadWarning()
   const library = page === 'visible' || page === 'removed' || page === 'missing'
   useEffect(() => {
+    let position = historyPosition(0)
     function onChange() {
       const next = here()
-      if (next !== route && !canLeave()) {
-        window.history.replaceState(null, '', `#${route}`)
+      const target = historyPosition(position + 1)
+      const delta = target - position
+      if (next !== route && hasDraft() && delta !== 0) {
+        // Back/forward already moved the browser. Restore the current entry
+        // while asking so cancelling doesn't overwrite the destination.
+        window.history.go(-delta)
+        leaveDraft(() => window.history.go(delta))
         return
       }
+      position = target
       setRoute(next)
       setOpen(false)
     }
@@ -238,7 +231,7 @@ function Studio({ session }: { session: Session }) {
     return () => window.removeEventListener('hashchange', onChange)
   }, [route])
   useEffect(() => {
-    if (upload || question) {
+    if (upload || question || prompt) {
       return
     }
     const dragOver = (e: DragEvent) => {
@@ -267,7 +260,7 @@ function Studio({ session }: { session: Session }) {
       window.removeEventListener('dragleave', leave)
       window.removeEventListener('drop', drop)
     }
-  }, [upload, question])
+  }, [upload, question, prompt])
   function sync() {
     setQuestion({
       title: t('grid.syncAsk'),
@@ -277,12 +270,18 @@ function Studio({ session }: { session: Session }) {
     })
   }
   function navigate(next: Route, tag = '') {
-    if ((next !== route || filter !== tag) && !canLeave()) {
+    if (next === route && filter === tag) {
+      setOpen(false)
       return
     }
-    setFilter(tag)
-    window.location.hash = next
-    setOpen(false)
+    leaveDraft(() => {
+      setFilter(tag)
+      if (next !== route) {
+        window.history.pushState({ kuraPosition: historyPosition(0) + 1 }, '', `#${next}`)
+        setRoute(next)
+      }
+      setOpen(false)
+    })
   }
   const showUpload = () => setUpload([])
   function link(item: Page) {
@@ -311,11 +310,24 @@ function Studio({ session }: { session: Session }) {
   if (!settings || !summary) {
     return <Loader />
   }
-  const provider = settings.storage.driver
+  const local = settings.storage.driver === 'local'
+  const storageName = local ? t('storage.local') : settings.storage.bucket
+  const total = t(summary.visible === 1 ? 'grid.totalOne' : 'grid.total', summary.visible)
+  const usage = importing ? t('grid.updating') : bytes(summary.size)
+  const storageLabel = importing ? `${storageName} · ${usage}` : `${storageName} · ${usage} · ${total}`
   const sidebar = (
     <aside className="sidebar">
       <div className="side-top">
-        <Brand />
+        <a
+          className="brand-link"
+          href="/"
+          target="_blank"
+          rel="noreferrer"
+          aria-label={t('nav.gallery')}
+          title={t('nav.gallery')}
+        >
+          <Brand />
+        </a>
         {mobile && (
           <>
             <Dialog.Title className="sr-only">{t('nav.menu')}</Dialog.Title>
@@ -360,23 +372,25 @@ function Studio({ session }: { session: Session }) {
             <progress value={queue[0].total ? queue[0].done : undefined} max={queue[0].total || 1} />
           </button>
         )}
-        <div className="side-info">
-          <SymbolIcon name={provider === 'local' ? 'folder' : 'cloud'} />
-          <div>
-            <strong>{provider === 's3' ? settings.storage.bucket : t('storage.local')}</strong>
-            <small>{importing ? t('grid.updating') : `${bytes(summary.size)} · ${t('grid.total', summary.visible)}`}</small>
-          </div>
-        </div>
         <div className="side-links">
+          <Button
+            className="storage-link"
+            kind="quiet"
+            icon={local ? 'folder' : 'cloud'}
+            title={storageLabel}
+            aria-label={`${t('nav.storage')} · ${storageLabel}`}
+            onClick={() => navigate('settings/storage')}
+          >
+            <span>{usage}</span>
+          </Button>
           <Language />
           <Tool
             label={t('nav.signOut')}
             icon="exit"
-            onClick={() => {
-              if (canLeave()) {
-                void api('/api/auth/sign-out', 'POST').then(requireAuth).catch(report)
-              }
-            }}
+            className="sign-out"
+            onClick={() => leaveDraft(() => {
+              void api('/api/auth/sign-out', 'POST').then(requireAuth).catch(report)
+            })}
           />
         </div>
       </div>
@@ -404,28 +418,22 @@ function Studio({ session }: { session: Session }) {
               {page === 'visible' && importing ? t('grid.updating') : summary[page].toLocaleString()}
             </span>
           )}
-          <div className="top-actions">
-            <a className="button quiet to-gallery" href="/" target="_blank" rel="noreferrer" title={t('nav.gallery')}>
-              <span>{t('nav.gallery')}</span>
-              <SymbolIcon name="arrow-right-up" />
-            </a>
-            {(library || page === 'jobs') && (
-              <>
-                <Button
-                  className="sync-action"
-                  icon="refresh-2"
-                  onClick={sync}
-                  aria-label={t('grid.sync')}
-                  title={t('grid.sync')}
-                >
-                  <span>{t('grid.sync')}</span>
-                </Button>
-                <Button icon="upload" kind="primary" onClick={showUpload}>
-                  {t('grid.upload')}
-                </Button>
-              </>
-            )}
-          </div>
+          {(library || page === 'jobs') && (
+            <div className="top-actions">
+              <Button
+                className="sync-action"
+                icon="refresh-2"
+                onClick={sync}
+                aria-label={t('grid.sync')}
+                title={t('grid.sync')}
+              >
+                <span>{t('grid.sync')}</span>
+              </Button>
+              <Button icon="upload" kind="primary" onClick={showUpload}>
+                {t('grid.upload')}
+              </Button>
+            </div>
+          )}
         </header>
         {library && (
           <Library
@@ -435,8 +443,6 @@ function Studio({ session }: { session: Session }) {
             status={page}
             tag={filter}
             clearTag={() => setFilter('')}
-            upload={showUpload}
-            sync={sync}
             ask={setQuestion}
           />
         )}
@@ -453,6 +459,18 @@ function Studio({ session }: { session: Session }) {
         )}
       </main>
       {question && <Confirmation question={question} close={() => setQuestion(undefined)} />}
+      {prompt && (
+        <Confirmation
+          question={{
+            title: t(prompt.kind === 'discard' ? 'common.unsaved' : 'common.conflict'),
+            body: t(prompt.kind === 'discard' ? 'common.discardHelp' : 'common.overwriteHelp'),
+            action: t(prompt.kind === 'discard' ? 'common.discard' : 'common.overwrite'),
+            cancel: t('common.keepEditing'),
+            danger: true,
+          }}
+          close={prompt.respond}
+        />
+      )}
       {upload && <Upload initial={upload} limit={session.maxBytes} close={() => setUpload(null)} />}
       {dragging && (
         <div className="drag-cover">

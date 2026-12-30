@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -81,9 +80,8 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
   await page.locator('.picture').click()
   const title = 'First light & sea'
   await page.locator('.editor-form input[name=title]').fill(title)
-  const cancelled = once(page, 'dialog').then(([dialog]) => dialog.dismiss())
   await page.locator('.nav-link').filter({ hasText: 'Settings' }).click()
-  await cancelled
+  await page.getByRole('dialog', { name: 'Unsaved changes' }).getByRole('button', { name: 'Keep editing' }).click()
   assert.equal(await page.locator('.editor-form input[name=title]').inputValue(), title)
   await page.locator('.editor-form .primary').click()
   await page.getByRole('button', { name: title, exact: true }).waitFor()

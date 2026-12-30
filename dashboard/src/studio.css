@@ -144,8 +144,8 @@ b {
   flex: 1;
 }
 .line,
-.brand,
 .button,
+.brand-link,
 .side-links,
 .nav-link,
 .sidebar,
@@ -157,11 +157,8 @@ b {
 .modal-actions,
 .tip,
 .notice,
-.side-info,
-.brand,
 .queue-card > span,
-.login-top,
-.back-link {
+.login-top {
   display: flex;
   align-items: center;
 }
@@ -276,11 +273,6 @@ b {
 .empty-icon svg {
   transform: rotate(7deg);
 }
-.empty .line {
-  margin-top: 14px;
-  justify-content: center;
-  flex-wrap: wrap;
-}
 .failure {
   max-width: 430px;
   margin: auto;
@@ -335,7 +327,7 @@ b {
   transform: translate(-50%, -50%);
   width: min(560px, calc(100vw - 32px));
   max-height: calc(100dvh - 40px);
-  z-index: 45;
+  z-index: 40;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: 18px;
@@ -366,6 +358,14 @@ b {
 }
 .modal.confirmation {
   width: min(426px, calc(100vw - 32px));
+}
+.confirmation .modal-heading h2 {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+.confirmation .modal-actions {
+  flex-wrap: wrap;
 }
 .confirmation p {
   overflow-wrap: anywhere;
@@ -463,11 +463,15 @@ progress::-moz-progress-bar {
   background: var(--accent);
 }
 .brand {
-  gap: 9px;
-  font-size: 21px;
-  font-weight: 680;
-  letter-spacing: -0.055em;
-  line-height: 1;
+  width: min(108px, var(--top) * 1.5);
+  height: auto;
+}
+.brand-link {
+  min-height: 44px;
+  border-radius: var(--radius);
+}
+.brand-link:hover {
+  opacity: 0.8;
 }
 .studio {
   height: 100%;
@@ -475,6 +479,7 @@ progress::-moz-progress-bar {
   overflow: hidden;
 }
 .sidebar {
+  --tool-size: 40px;
   flex-direction: column;
   align-items: stretch;
   width: var(--side);
@@ -485,7 +490,7 @@ progress::-moz-progress-bar {
 .side-top {
   height: var(--top);
   flex-shrink: 0;
-  padding: 0 23px;
+  padding: 0 14px 0 23px;
   justify-content: space-between;
 }
 .sidebar nav {
@@ -550,36 +555,36 @@ progress::-moz-progress-bar {
   color: var(--danger);
 }
 .side-bottom {
-  padding: 14px 14px 16px;
+  padding: 10px 13px max(14px, env(safe-area-inset-bottom));
   margin-top: auto;
 }
-.side-info {
-  gap: 11px;
-  padding: 16px 9px;
-  border-top: 1px solid var(--border);
-}
-.side-info > div {
-  min-width: 0;
-  display: grid;
-  gap: 1px;
-}
-.side-info strong,
-.queue-card {
-  font-size: 13px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.side-info small {
-  font-size: 11px;
-}
-.side-info > svg {
-  color: var(--subtle);
-}
 .side-links {
-  justify-content: space-between;
+  padding: 2px;
+  border: 1px solid rgb(var(--color-label) / 0.04);
+  border-radius: 12px;
+  background: rgb(var(--color-label) / 0.04);
 }
-.side-links .button {
+.sidebar .square {
+  width: var(--tool-size);
+  height: var(--tool-size);
+  flex-shrink: 1;
+  min-width: 32px;
+}
+.side-links .storage-link {
+  margin-right: auto;
+  height: var(--tool-size);
+  padding: 0 8px;
+  gap: 10px;
+  font-size: 12px;
+}
+.storage-link svg {
+  color: var(--accent);
+}
+.side-links .sign-out:hover:not(:disabled) {
+  color: var(--danger);
+}
+.offline {
+  margin: 0 11px 12px;
   font-size: 12px;
 }
 .queue-card {
@@ -590,6 +595,7 @@ progress::-moz-progress-bar {
   padding: 12px;
   border-radius: var(--radius);
   background: var(--fill);
+  font-size: 13px;
 }
 .queue-card > span {
   gap: 7px;
@@ -625,12 +631,6 @@ progress::-moz-progress-bar {
   margin-left: auto;
   gap: 10px;
 }
-.to-gallery {
-  margin-right: 4px;
-}
-.to-gallery svg {
-  width: 16px;
-}
 .drag-cover {
   z-index: 70;
   display: flex;
@@ -646,37 +646,32 @@ progress::-moz-progress-bar {
 }
 .login {
   min-height: 100%;
-  position: relative;
+  display: flex;
+  flex-direction: column;
   background: rgb(var(--color-secondarySystemBackground) / 0.5);
 }
 .login-top {
-  height: 86px;
-  padding: 0 clamp(24px, 5vw, 80px);
-  justify-content: space-between;
+  padding: 20px;
+  justify-content: flex-end;
+}
+.login-top .button {
+  width: 44px;
+  height: 44px;
+}
+.login-top svg {
+  width: 22px;
+  height: 22px;
 }
 .login-main {
+  flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: clamp(60px, 10vw, 180px);
-  min-height: calc(100dvh - 86px);
-  padding: 24px 24px 9vh;
+  padding: 0 24px clamp(24px, 9dvh, 84px);
 }
-.aperture {
-  position: relative;
-  width: min(41vw, 580px);
-  color: var(--accent);
-}
-.aperture:before {
-  content: '';
-  position: absolute;
-  inset: -8%;
-  background: radial-gradient(closest-side, var(--tint), transparent);
-  pointer-events: none;
-}
-.aperture svg {
-  width: 100%;
-  height: auto;
+.login-main .brand {
+  width: min(36vw, 480px);
 }
 .login-form {
   display: grid;
@@ -701,7 +696,7 @@ progress::-moz-progress-bar {
   min-height: 44px;
   font-size: 14px;
 }
-.login-form > .button {
+.login-form .field + .button {
   margin-top: 6px;
 }
 .login-form > .button,
@@ -729,18 +724,8 @@ progress::-moz-progress-bar {
   flex: 1;
   border-top: 1px solid var(--border);
 }
-.back-link {
-  justify-self: center;
-  font-size: 13px;
-  gap: 6px;
-  color: var(--muted);
-}
-.back-link:hover {
-  color: var(--ink);
-}
 @media (max-width: 1100px) {
   :root {
-    --side: 194px;
     --gut: 20px;
     --top: 70px;
   }
@@ -752,6 +737,7 @@ progress::-moz-progress-bar {
     --top: 66px;
   }
   .sidebar {
+    --tool-size: 44px;
     position: fixed;
     inset: 0 auto 0 0;
     z-index: 31;
@@ -776,26 +762,29 @@ progress::-moz-progress-bar {
     font-size: 20px;
   }
 }
-@media (max-width: 760px) {
-  .aperture {
-    display: none;
+@media (max-width: 760px), (max-width: 920px) and (orientation: portrait) {
+  .login-top {
+    padding: 14px;
   }
   .login-main {
-    padding-bottom: 12vh;
+    flex-direction: column;
+    gap: clamp(24px, 4dvh, 40px);
   }
-  .login-top {
-    height: 72px;
+  .login-main .brand {
+    width: min(44vw, 184px);
   }
-  .to-gallery span,
+  .login-title {
+    text-align: center;
+  }
+}
+@media (max-width: 760px) {
   .sync-action span {
     display: none;
   }
-  .top-actions > .sync-action,
-  .top-actions > .to-gallery {
+  .top-actions > .sync-action {
     width: 34px;
     height: 34px;
     padding: 0;
-    margin: 0;
   }
 }
 @media (max-width: 560px) {
@@ -840,9 +829,6 @@ progress::-moz-progress-bar {
   .field textarea {
     font-size: 16px;
   }
-  .side-bottom {
-    padding-bottom: max(14px, env(safe-area-inset-bottom));
-  }
   .oidc-settings .button.primary {
     width: 100%;
   }
@@ -857,8 +843,7 @@ progress::-moz-progress-bar {
   }
 }
 @media (max-width: 379px) {
-  .topbar .count,
-  .top-actions .to-gallery {
+  .topbar .count {
     display: none;
   }
 }
