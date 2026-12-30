@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -98,7 +98,13 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
   await page.locator('.nav-link').filter({ hasText: 'All photos' }).click()
   await page.locator('.top-actions .primary').click()
   const file = join(dir, 'shore.jpg')
-  execFileSync('vips', ['black', file, '300', '180', '--bands', '3'])
+  const jpeg = await page.evaluate(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 300
+    canvas.height = 180
+    return canvas.toDataURL('image/jpeg').split(',')[1]
+  })
+  await writeFile(file, jpeg, 'base64')
   await page.locator('input[type=file]').setInputFiles(file)
   await page.locator('input[name=folder]').fill('沿海/冬')
   await page.locator('.upload-dialog input[name=tags]').fill('Ocean, Film')

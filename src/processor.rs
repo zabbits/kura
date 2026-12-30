@@ -1,3 +1,5 @@
+mod images;
+
 use std::{collections::BTreeSet, path::Path, process::Output, sync::LazyLock, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -53,7 +55,7 @@ impl Photo {
     }
 }
 
-const EXIF_FIELDS: &str = "FileTypeExtension ImageWidth ImageHeight Orientation# Make Model Software Artist Copyright
+const EXIF_FIELDS: &str = "Orientation# Make Model Software Artist Copyright
 ExposureTime FNumber ExposureProgram ISO ShutterSpeedValue ApertureValue BrightnessValue
 ExposureCompensation MaxApertureValue OffsetTime OffsetTimeOriginal OffsetTimeDigitized
 LightSource Flash FocalLength FocalLengthIn35mmFormat LensMake LensModel ColorSpace ExposureMode
@@ -72,7 +74,7 @@ async fn command(cmd: &mut Command) -> Result<Output> {
         tokio::time::timeout(Duration::from_secs(90), cmd.kill_on_drop(true).output()).await??;
     ensure!(
         result.status.success(),
-        "Media tool failed: {}",
+        "ExifTool failed: {}",
         String::from_utf8_lossy(&result.stderr)
             .chars()
             .take(350)
@@ -81,10 +83,7 @@ async fn command(cmd: &mut Command) -> Result<Output> {
     Ok(result)
 }
 
-pub async fn check_tools(cfg: &Config) -> Result<()> {
-    command(Command::new("vips").arg("--version"))
-        .await
-        .context("Install libvips tools (vips)")?;
+pub async fn check_exiftool(cfg: &Config) -> Result<()> {
     command(Command::new(&cfg.exiftool).arg("-ver"))
         .await
         .context("Install ExifTool or set EXIFTOOL_PATH")?;
@@ -102,7 +101,7 @@ fn normalize_date(date: &str, offset: &str) -> Option<String> {
     )
 }
 
-async fn read_exif(cfg: &Config, input: &Path, key: &str) -> Result<Value> {
+async fn read_exif(cfg: &Config, input: &Path) -> Result<Value> {
     let output = command(
         Command::new(&cfg.exiftool)
             .args(["-j", "-struct", "-charset", "filename=UTF8"])
@@ -113,24 +112,8 @@ async fn read_exif(cfg: &Config, input: &Path, key: &str) -> Result<Value> {
     let mut exif = serde_json::from_slice::<Vec<Value>>(&output.stdout)?
         .pop()
         .context("No metadata")?;
-    // FileType is a display name (for example, "Extended WEBP").
-    let kind = exif["FileTypeExtension"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let ext = extension(key);
-    ensure!(
-        kind == ext
-            || matches!(
-                (kind.as_str(), ext.as_str()),
-                ("jpg" | "jpeg", "jpg" | "jpeg")
-                    | ("tiff" | "tif", "tiff" | "tif")
-                    | ("heic" | "heif", "heic" | "heif" | "hif")
-            ),
-        "Image type differs from extension"
-    );
     let obj = exif.as_object_mut().context("Invalid ExifTool response")?;
-    for field in ["SourceFile", "FileTypeExtension", "Warning", "Error"] {
+    for field in ["SourceFile", "Warning", "Error"] {
         obj.remove(field);
     }
     // Numeric camera and lens names can be serialized as numbers by ExifTool.
@@ -309,49 +292,6 @@ async fn motion(path: &Path, size: u64, exif: &Value) -> Option<Value> {
     None
 }
 
-fn analyze(image: &image::DynamicImage) -> Result<(String, Value)> {
-    let thumb = image.thumbnail(100, 100).to_rgba8();
-    let hash = thumbhash::rgba_to_thumb_hash(
-        thumb.width() as usize,
-        thumb.height() as usize,
-        thumb.as_raw(),
-    );
-    let (mut sum, mut square, mut dark, mut light) = (0., 0., 0., 0.);
-    for p in thumb.pixels() {
-        let y =
-            (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])) / 255.;
-        sum += y;
-        square += y * y;
-        if y < 0.335 {
-            dark += 1.;
-        }
-        if y > 0.665 {
-            light += 1.;
-        }
-    }
-    let n = f64::from(thumb.width() * thumb.height());
-    let avg = sum / n;
-    let contrast = (square / n - avg * avg).max(0.).sqrt() * 200.;
-    let tone = if avg < 0.3 && dark / n > 0.6 {
-        "low-key"
-    } else if avg > 0.7 && light / n > 0.6 {
-        "high-key"
-    } else if contrast > 60. && dark / n > 0.3 && light / n > 0.3 {
-        "high-contrast"
-    } else {
-        "normal"
-    };
-    Ok((
-        hex::encode(hash),
-        json!({
-            "toneType": tone, "brightness": (avg * 100.).round(),
-            "contrast": contrast.round(),
-            "shadowRatio": (dark * 100. / n).round() / 100.,
-            "highlightRatio": (light * 100. / n).round() / 100.
-        }),
-    ))
-}
-
 fn name_and_date(key: &str, exif: &Value, modified: &str) -> (String, String) {
     static DATE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[0-9]{4}-[0-9]{2}-[0-9]{2}").unwrap());
@@ -385,27 +325,6 @@ fn name_and_date(key: &str, exif: &Value, modified: &str) -> (String, String) {
     )
 }
 
-fn derivatives(thumb: &Path, og: &Path) -> Result<(String, Value)> {
-    use image::{imageops, imageops::FilterType};
-    let decoded = image::open(thumb)?;
-    let photo = decoded.resize(1200, 628, FilterType::Lanczos3).into_rgb8();
-    let soft = decoded
-        .resize_to_fill(120, 63, FilterType::Triangle)
-        .blur(6.)
-        .brighten(-80);
-    let mut card = soft
-        .resize_exact(1200, 628, FilterType::Triangle)
-        .into_rgb8();
-    imageops::overlay(
-        &mut card,
-        &photo,
-        (1200 - photo.width() as i64) / 2,
-        (628 - photo.height() as i64) / 2,
-    );
-    card.save(og)?;
-    analyze(&decoded)
-}
-
 pub struct Input<'a> {
     pub file: &'a Path,
     pub key: &'a str,
@@ -415,7 +334,12 @@ pub struct Input<'a> {
     pub cache: &'a Path,
 }
 
-pub async fn process(cfg: &Config, site: &Site, input: Input<'_>) -> Result<Photo> {
+pub async fn process(
+    cfg: &Config,
+    site: &Site,
+    decoder: &tokio::sync::Mutex<()>,
+    input: Input<'_>,
+) -> Result<Photo> {
     let Input {
         file,
         key,
@@ -429,34 +353,27 @@ pub async fn process(cfg: &Config, site: &Site, input: Input<'_>) -> Result<Phot
         size > 0 && size <= cfg.max_bytes as u64,
         "Invalid image size"
     );
-    let (mut exif, digest) = tokio::try_join!(read_exif(cfg, file, key), digest_file(file))?;
-    let dimensions = |k: &str| {
-        exif[k]
-            .as_u64()
-            .filter(|w| *w > 0 && *w <= 100_000)
-            .context("Invalid dimensions")
-    };
-    let (mut w, mut h) = (dimensions("ImageWidth")?, dimensions("ImageHeight")?);
-    ensure!(w * h <= 300_000_000, "Too many pixels");
-    if matches!(exif["Orientation"].as_u64(), Some(5..=8)) {
-        std::mem::swap(&mut w, &mut h);
-    }
-
-    let thumb = cache.join("thumb.jpg");
-    let og = cache.join("og.jpg");
-    let length = site.thumb_size.to_string();
-    command(
-        Command::new("vips")
-            .env("VIPS_CONCURRENCY", "2")
-            .arg("thumbnail")
-            .arg(file)
-            .arg(format!("{}[Q={},strip]", thumb.display(), site.quality))
-            .arg(&length)
-            .args(["--height", &length, "--size", "down"]),
-    )
-    .await?;
-    let (thumb_hash, tone_analysis) =
-        tokio::task::spawn_blocking(move || derivatives(&thumb, &og)).await??;
+    let ext = extension(key);
+    let (mut exif, digest) = tokio::try_join!(read_exif(cfg, file), digest_file(file))?;
+    let orientation = exif["Orientation"]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(1);
+    let (source, output) = (file.to_owned(), cache.to_owned());
+    let (edge, quality) = (site.thumb_size, site.quality);
+    let format = ext.to_ascii_uppercase();
+    // Overlap metadata and storage I/O, but decode only one image at a time.
+    let permit = decoder.lock().await;
+    let images::Rendered {
+        width,
+        height,
+        thumb_hash,
+        tone_analysis,
+    } = tokio::task::spawn_blocking(move || {
+        images::render(&source, &ext, orientation, edge, quality, &output)
+    })
+    .await??;
+    drop(permit);
     let keywords = keywords(&exif);
     let regions = regions(&exif["RegionInfo"]);
     let mut tags = BTreeSet::from_iter(keywords.iter().cloned());
@@ -493,8 +410,6 @@ pub async fn process(cfg: &Config, site: &Site, input: Input<'_>) -> Result<Phot
     };
     let obj = exif.as_object_mut().unwrap();
     for k in [
-        "ImageWidth",
-        "ImageHeight",
         "RegionInfo",
         "Subject",
         "Keywords",
@@ -516,10 +431,10 @@ pub async fn process(cfg: &Config, site: &Site, input: Input<'_>) -> Result<Phot
         original_url: format!("/media/{id}/original.{}?v={rev}", extension(key)),
         thumbnail_url: format!("/media/{id}/thumb.jpg?v={rev}"),
         og_image_url: format!("/og/{id}?v={rev}"),
-        width: w as u32,
-        height: h as u32,
-        aspect_ratio: w as f64 / h as f64,
-        format: extension(key).to_ascii_uppercase(),
+        width,
+        height,
+        aspect_ratio: f64::from(width) / f64::from(height),
+        format,
         last_modified: modified.into(),
         size,
         digest,

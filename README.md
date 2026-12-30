@@ -95,14 +95,14 @@ Compose 读取仓库根目录的 `.env`。原生进程直接读取环境变量�
 
 在仓库根目录运行以下命令。构建需要 Rust 1.95 及以上、Node.js 26、pnpm 12.3.2、Make、tar、C/C++ 工具链、CMake、pkg-config。未安装 pnpm 时，Makefile 会通过 npx 调用指定版本。
 
-运行时需要 libvips 命令行工具和 ExifTool。需要 HEIF / AVIF 时还要安装对应的解码插件。Makefile 优先使用系统 ExifTool，也会从画廊依赖中寻找捆绑的 Perl 版本。
+图片由 Rust 处理。读取元数据需要 ExifTool。Makefile 优先使用系统 ExifTool，也会从画廊依赖中寻找捆绑的 Perl 版本。
 
 ```sh
 make install
 make run
 ```
 
-`make run` 构建两套界面和 Rust 发布版，并在当前目录启动服务。首次令牌位于 `data/setup-token`。后续使用 `make serve` 直接运行已有产物，沿用 Makefile 的 ExifTool 路径检测。若直接运行 `./target/release/kura`，请确保 `vips` 和 `exiftool` 可用，或传入 `EXIFTOOL_PATH`。
+`make run` 构建两套界面和 Rust 发布版，并在当前目录启动服务。首次令牌位于 `data/setup-token`。后续使用 `make serve` 直接运行已有产物，沿用 Makefile 的 ExifTool 路径检测。若直接运行 `./target/release/kura`，请确保 `exiftool` 可用，或传入 `EXIFTOOL_PATH`。
 
 如需分别构建，可运行 `make server`、`make gallery`、`make dashboard`。画廊与后台产物分别位于 `dist/gallery/` 和 `dist/dashboard/`。[画廊构建说明](gallery/README.md)包含上游版本更新和验证步骤。
 

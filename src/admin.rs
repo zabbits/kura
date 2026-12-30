@@ -214,8 +214,7 @@ async fn stale_originals(app: &App, ids: &[String], source: Arc<Source>) -> Resu
     if rows.len() != ids.len() {
         return Err(Error::MISSING);
     }
-    let library = Library { app, source };
-    let library = &library;
+    let library = &Library::new(app, source);
     let changed = stream::iter(rows)
         .map(|(id, key, stamp, video)| async move {
             let stale = match library.metadata(&key, video.as_deref()).await {

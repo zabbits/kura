@@ -969,10 +969,10 @@ async fn recognizes_extended_webp_and_rejects_misnamed_images() {
     let root = site.root.path();
     let jpg = image_bytes(root, false);
     let out = root.join("photo.webp");
+    fs::write(&out, include_bytes!("fixtures/stripes.webp")).unwrap();
     assert!(
-        Command::new("vips")
-            .arg("copy")
-            .arg(root.join("sample.jpg"))
+        Command::new(exiftool())
+            .args(["-overwrite_original", "-Make=Kura"])
             .arg(&out)
             .output()
             .unwrap()
@@ -980,12 +980,131 @@ async fn recognizes_extended_webp_and_rejects_misnamed_images() {
             .success()
     );
     let webp = fs::read(out).unwrap();
+    assert_eq!(&webp[12..16], b"VP8X");
     let upload = site
-        .upload("", &[("photo.webp", &webp), ("mismatch.png", &jpg)], 202)
+        .upload(
+            "",
+            &[
+                ("photo.webp", &webp),
+                ("mismatch.png", &jpg),
+                ("mismatch.avif", include_bytes!("fixtures/ten-bit.heic")),
+                ("mismatch.heic", include_bytes!("fixtures/rotated.avif")),
+            ],
+            202,
+        )
         .await;
     let result = site.task(upload, false).await;
-    assert_eq!(result["failed"], 1);
+    assert_eq!(result["failed"], 3);
     let manifest = site.manifest().await;
+    assert_eq!(manifest["data"].as_array().unwrap().len(), 1);
     assert_eq!(manifest["data"][0]["format"], "WEBP");
+    assert_eq!(manifest["data"][0]["exif"]["Make"], "Kura");
     assert!(!root.join("photos/mismatch.png").exists());
+}
+
+#[tokio::test]
+async fn publishes_all_afilmory_image_formats_and_gif() {
+    use image::{DynamicImage, Frame, ImageFormat, RgbaImage, codecs::gif::GifEncoder};
+    use std::io::Cursor;
+
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    // The fixtures share the same red/blue stripes (first frame for animations).
+    // rotated.avif turns them clockwise in the container, putting red on top.
+    let stripes = DynamicImage::ImageRgb8(image::RgbImage::from_fn(128, 80, |x, _| {
+        image::Rgb(if x < 64 { [255, 0, 0] } else { [0, 0, 255] })
+    }));
+    let encode = |format| {
+        let mut buf = Cursor::new(Vec::new());
+        stripes.write_to(&mut buf, format).unwrap();
+        buf.into_inner()
+    };
+    let jpg = encode(ImageFormat::Jpeg);
+    let bmp = encode(ImageFormat::Bmp);
+    let mut gif = Vec::new();
+    GifEncoder::new(&mut gif)
+        .encode_frames([
+            Frame::new(stripes.to_rgba8()),
+            Frame::new(RgbaImage::from_pixel(
+                128,
+                80,
+                image::Rgba([0, 255, 0, 255]),
+            )),
+        ])
+        .unwrap();
+    let heic = include_bytes!("fixtures/ten-bit.heic");
+    let heif = include_bytes!("fixtures/twelve-bit.heic");
+    let avif = include_bytes!("fixtures/rotated.avif");
+    let deep_avif = include_bytes!("fixtures/twelve-bit.avif");
+    let cases: &[(&str, &[u8], &str)] = &[
+        ("photo.JPG", &jpg, "image/jpeg"),
+        (
+            "photo.jpeg",
+            include_bytes!("fixtures/arithmetic.jpeg"),
+            "image/jpeg",
+        ),
+        (
+            "photo.png",
+            include_bytes!("fixtures/stripes.png"),
+            "image/png",
+        ),
+        (
+            "photo.webp",
+            include_bytes!("fixtures/animated.webp"),
+            "image/webp",
+        ),
+        ("rotated.avif", avif, "image/avif"),
+        ("deep.avif", deep_avif, "image/avif"),
+        (
+            "sequence.avif",
+            include_bytes!("fixtures/sequence.avif"),
+            "image/avif",
+        ),
+        ("photo.bmp", &bmp, "image/bmp"),
+        (
+            "photo.tiff",
+            include_bytes!("fixtures/palette.tiff"),
+            "image/tiff",
+        ),
+        (
+            "photo.tif",
+            include_bytes!("fixtures/stripes.tif"),
+            "image/tiff",
+        ),
+        ("photo.heic", heic, "image/heic"),
+        ("photo.heif", heif, "image/heif"),
+        ("photo.HIF", heic, "image/heif"),
+        ("photo.gif", &gif, "image/gif"),
+    ];
+    let files: Vec<_> = cases
+        .iter()
+        .map(|&(name, bytes, _)| (name, bytes))
+        .collect();
+    let upload = site.upload("", &files, 202).await;
+    site.task(upload, true).await;
+    let manifest = site.manifest().await;
+    let photos = manifest["data"].as_array().unwrap();
+    assert_eq!(photos.len(), cases.len());
+    for &(name, bytes, mime) in cases {
+        let p = photos.iter().find(|p| p["s3Key"] == name).unwrap();
+        let rotated = name == "rotated.avif";
+        let (w, h) = if rotated { (80, 128) } else { (128, 80) };
+        assert_eq!(p["width"], w, "{name}");
+        assert_eq!(p["height"], h, "{name}");
+        let (headers, original) = site
+            .request("GET", p["originalUrl"].as_str().unwrap(), &[], vec![], 200)
+            .await;
+        assert_eq!(headers[header::CONTENT_TYPE], mime, "{name}");
+        assert_eq!(original, bytes, "{name}");
+        let (headers, thumbnail) = site
+            .request("GET", p["thumbnailUrl"].as_str().unwrap(), &[], vec![], 200)
+            .await;
+        assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+        let thumb = image::load_from_memory_with_format(&thumbnail, ImageFormat::Jpeg)
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(thumb.dimensions(), (w, h), "{name}");
+        assert!(thumb.get_pixel(w / 4, h / 4)[0] > 220, "{name}");
+        assert!(thumb.get_pixel(3 * w / 4, 3 * h / 4)[2] > 220, "{name}");
+    }
 }

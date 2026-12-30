@@ -347,10 +347,7 @@ fn reason(error: &anyhow::Error) -> &'static str {
 
 // True when the public snapshot may have changed.
 async fn run(app: &App, id: &str, work: Work) -> anyhow::Result<bool> {
-    let lib = Library {
-        app,
-        source: app.snapshot.load().source.clone(),
-    };
+    let lib = &Library::new(app, app.snapshot.load().source.clone());
     match work {
         Work::Upload { files, tags } => {
             let dir = app.cfg.data.join("staging").join(id);

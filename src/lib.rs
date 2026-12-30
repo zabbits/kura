@@ -80,7 +80,7 @@ pub async fn build(mut cfg: Config) -> anyhow::Result<Server> {
             && template.contains("/*KURA_CONFIG*/"),
         "Incorrect Kura gallery template"
     );
-    processor::check_tools(&cfg).await?;
+    processor::check_exiftool(&cfg).await?;
     let db = config::database(&cfg.data).await?;
     auth::setup_secret(&mut cfg, &db).await?;
     let store = config::get(&db, "storage").await?;

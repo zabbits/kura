@@ -10,7 +10,7 @@ use opendal::Metadata;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{FromRow, types::Json};
-use tokio::fs;
+use tokio::{fs, sync::Mutex};
 
 use crate::{
     App, id,
@@ -78,11 +78,20 @@ fn fingerprint(image: &Metadata, video: Option<(&str, &Metadata)>) -> String {
 }
 
 pub struct Library<'a> {
-    pub app: &'a App,
-    pub source: Arc<Source>,
+    app: &'a App,
+    source: Arc<Source>,
+    decoder: Mutex<()>,
 }
 
-impl Library<'_> {
+impl<'a> Library<'a> {
+    pub fn new(app: &'a App, source: Arc<Source>) -> Self {
+        Self {
+            app,
+            source,
+            decoder: Mutex::new(()),
+        }
+    }
+
     pub async fn plan(&self, rebuild: Option<&[String]>) -> Result<Plan> {
         let inventory = self.source.inventory().await.context("Listing storage")?;
         let videos: BTreeMap<_, _> = inventory
@@ -257,6 +266,7 @@ impl Library<'_> {
         let photo = processor::process(
             &self.app.cfg,
             &site,
+            &self.decoder,
             Input {
                 file: &file,
                 key,
@@ -289,6 +299,7 @@ impl Library<'_> {
         let photo = processor::process(
             &self.app.cfg,
             &site,
+            &self.decoder,
             Input {
                 file: &file,
                 key,

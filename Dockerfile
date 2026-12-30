@@ -33,7 +33,7 @@ RUN --mount=type=bind,source=src,target=/src/src \
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get -o Acquire::Retries=4 update && apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
-      ca-certificates curl libvips-tools libimage-exiftool-perl libheif-plugin-libde265 libheif-plugin-aomdec \
+      ca-certificates curl libimage-exiftool-perl \
     && rm -r /var/lib/apt/lists/* \
     && install -d -m 0700 -o 10001 -g 10001 /data /photos
 
