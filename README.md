@@ -4,14 +4,12 @@ Kura 是基于 [Afilmory](https://github.com/Afilmory/Afilmory) 的自托管摄�
 
 ## Docker 部署
 
-在仓库根目录运行以下命令:
+在仓库根目录运行以下命令：
 
 ```sh
 docker compose up -d --build
 docker compose exec kura cat /data/setup-token
 ```
-
-使用预构建镜像时，在 `.env` 中设置 [`KURA_IMAGE`](.env.example) 为 `ghcr.io/owner/repo:latest`（仓库路径小写），将 `--build` 换成 `--no-build --pull always`。`latest` 可换成具体版本，如 `1.2.3`。
 
 ## 本地启动
 
@@ -27,8 +25,6 @@ just run
 ## 首次使用
 
 打开[管理后台](http://localhost:8080/platform/)，输入初始化令牌创建站主账号，上传照片后即可[查看画廊](http://localhost:8080/)。
-
-可在「设置 → 账号」配置 OIDC。启用前请在身份服务中限制应用访问权限，首个成功登录的 OIDC 用户会成为站主。
 
 ## 致谢与版权
 
