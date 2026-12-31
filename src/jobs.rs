@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     convert::Infallible,
     time::{Duration, Instant},
 };
@@ -255,6 +255,82 @@ async fn upload(State(app): State<App>, mut form: Multipart) -> Result<(StatusCo
     }
 }
 
+// The single worker can prepare one photo while saving another. Track those
+// stages by the original multipart index, which survives retries and pairing.
+#[derive(Default)]
+pub struct ActiveUpload {
+    id: String,
+    photos: BTreeMap<usize, PhotoStage>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+enum PhotoStage {
+    Queued,
+    Processing,
+    Saving,
+    Failed { error: Option<String> },
+}
+
+#[derive(Serialize)]
+struct UploadStatus {
+    state: String,
+    pending: BTreeMap<usize, PhotoStage>,
+}
+
+impl App {
+    async fn upload_stage(&self, index: usize, stage: PhotoStage) {
+        self.upload.lock().await.photos.insert(index, stage);
+    }
+}
+
+async fn upload_status(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> Result<Json<UploadStatus>> {
+    let source = app.snapshot.load().source.id.clone();
+    let (state, DbJson(work), message): (String, DbJson<Work>, String) = sqlx::query_as(
+        "SELECT state,payload,message FROM jobs WHERE id=? AND source=? AND kind='upload'",
+    )
+    .bind(&id)
+    .bind(source)
+    .fetch_one(&app.db)
+    .await?;
+    let Work::Upload { files, .. } = work else {
+        return Err(Error::MISSING);
+    };
+    if state == "running" {
+        let active = app.upload.lock().await;
+        if active.id == id {
+            return Ok(Json(UploadStatus {
+                state,
+                pending: active.photos.clone(),
+            }));
+        }
+    }
+    // Successful photos have already been removed from the durable retry
+    // payload. This also works after a restart or a retry of a partial batch.
+    let pending = files
+        .into_iter()
+        .map(|file| {
+            let stage = if state == "failed" {
+                let error = message
+                    .lines()
+                    .find_map(|line| match line.split_once('\t') {
+                        Some((code, key)) if key == file.key => Some(code.to_owned()),
+                        None => Some(line.to_owned()),
+                        _ => None,
+                    });
+                PhotoStage::Failed { error }
+            } else {
+                PhotoStage::Queued
+            };
+            (file.index, stage)
+        })
+        .collect();
+    Ok(Json(UploadStatus { state, pending }))
+}
+
 struct Progress<'a> {
     app: &'a App,
     id: &'a str,
@@ -355,16 +431,28 @@ async fn run(app: &App, id: &str, work: Work) -> anyhow::Result<()> {
             let mut progress = Progress::start(app, id, files.len()).await?;
             let mut prepared = stream::iter(files)
                 .map(|item| async move {
+                    app.upload_stage(item.index, PhotoStage::Processing).await;
                     let result = lib.prepare_upload(dir, &item).await;
                     (item, result)
                 })
                 .buffered(IN_FLIGHT);
             while let Some((item, photo)) = prepared.next().await {
                 let result = match photo {
-                    Ok(photo) => lib.upload(dir, &item, photo, &tags).await,
+                    Ok(photo) => {
+                        app.upload_stage(item.index, PhotoStage::Saving).await;
+                        lib.upload(dir, &item, photo, &tags).await
+                    }
                     Err(e) => Err(e),
                 };
-                if result.is_ok() {
+                if let Err(e) = &result {
+                    app.upload_stage(
+                        item.index,
+                        PhotoStage::Failed {
+                            error: Some(reason(e).to_owned()),
+                        },
+                    )
+                    .await;
+                } else {
                     // Completed entries are removed in order. At this point
                     // only earlier failures precede this item in the payload.
                     sqlx::query("UPDATE jobs SET payload=json_remove(payload, ?) WHERE id=?")
@@ -372,6 +460,7 @@ async fn run(app: &App, id: &str, work: Work) -> anyhow::Result<()> {
                         .bind(id)
                         .execute(&app.db)
                         .await?;
+                    app.upload.lock().await.photos.remove(&item.index);
                     let _ = fs::remove_file(dir.join(item.index.to_string())).await;
                     if let Some((_, index)) = &item.video {
                         let _ = fs::remove_file(dir.join(index.to_string())).await;
@@ -425,6 +514,15 @@ async fn next(app: &App) -> anyhow::Result<bool> {
     let Some((id, DbJson(work))) = pending else {
         return Ok(false);
     };
+    if let Work::Upload { files, .. } = &work {
+        *app.upload.lock().await = ActiveUpload {
+            id: id.clone(),
+            photos: files
+                .iter()
+                .map(|file| (file.index, PhotoStage::Queued))
+                .collect(),
+        };
+    }
     app.signal("jobs");
     let result = run(app, &id, work).await;
     library::publish(app).await?;
@@ -528,6 +626,7 @@ pub fn routes(max_bytes: usize) -> Router<App> {
                 max_bytes.saturating_mul(8).saturating_add(1024 * 1024),
             )),
         )
+        .route("/uploads/{id}", get(upload_status))
         .route("/sync", post(sync))
         .route("/jobs", get(list))
         .route("/jobs/{id}/retry", post(retry))

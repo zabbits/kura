@@ -27,7 +27,8 @@ import { SettingsPanel } from './Settings'
 import type { Page, Session } from './types'
 import type { Question } from './ui'
 import { Brand, Button, Confirmation, Failure, Field, Language, Loader, SymbolIcon, Tool } from './ui'
-import { Upload } from './Upload'
+import type { UploadDraft } from './Upload'
+import { Uploads } from './Upload'
 
 function useOidcError() {
   const [error, setError] = useState(() => {
@@ -196,7 +197,7 @@ function Studio({ session }: { session: Session }) {
     layout.addEventListener('change', change)
     return () => layout.removeEventListener('change', change)
   }, [])
-  const [upload, setUpload] = useState<File[] | null>(null)
+  const [upload, setUpload] = useState<UploadDraft>()
   const [question, setQuestion] = useState<Question>()
   const prompt = useDraftPrompt()
   const [dragging, setDragging] = useState(false)
@@ -249,7 +250,7 @@ function Studio({ session }: { session: Session }) {
       e.preventDefault()
       setDragging(false)
       if (e.dataTransfer?.files.length) {
-        setUpload(Array.from(e.dataTransfer.files))
+        setUpload({ files: Array.from(e.dataTransfer.files) })
       }
     }
     window.addEventListener('dragover', dragOver)
@@ -283,7 +284,7 @@ function Studio({ session }: { session: Session }) {
       setOpen(false)
     })
   }
-  const showUpload = () => setUpload([])
+  const showUpload = () => setUpload({ files: [] })
   function link(item: Page) {
     const count = item === 'jobs' ? queue.length || failed : item === 'settings' ? null : summary?.[item]
     return (
@@ -471,7 +472,7 @@ function Studio({ session }: { session: Session }) {
           close={prompt.respond}
         />
       )}
-      {upload && <Upload initial={upload} limit={session.maxBytes} close={() => setUpload(null)} />}
+      <Uploads draft={upload} limit={session.maxBytes} select={setUpload} />
       {dragging && (
         <div className="drag-cover">
           <SymbolIcon name="upload" size={38} />

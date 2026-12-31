@@ -31,8 +31,7 @@
   margin: 10px 0 18px;
 }
 .upload-dialog .tip,
-.upload-dialog .error-text,
-.transfer {
+.upload-dialog .error-text {
   margin-top: 15px;
 }
 .upload-list {
@@ -46,7 +45,6 @@
 }
 .list-heading,
 .file-row,
-.transfer > div,
 .small-line,
 .toggle-row,
 .submit-line,
@@ -100,21 +98,120 @@
   border-radius: inherit;
   outline-offset: -2px;
 }
-.file-row strong {
+.file-row strong,
+.transfer-name {
   font-weight: 480;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   flex: 1;
 }
-.transfer > div {
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--subtle);
-  margin-bottom: 8px;
+.upload-tasks {
+  position: fixed;
+  right: max(var(--gut), env(safe-area-inset-right));
+  bottom: max(var(--gut), env(safe-area-inset-bottom));
+  z-index: 20;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 12px 40px rgb(var(--color-systemBackground) / 0.4);
+  font-size: 13px;
+  animation: appear 0.18s ease-out;
 }
-.transfer strong {
+.upload-tasks > button {
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: inherit;
+  color: var(--subtle);
+}
+.upload-tasks > button:hover {
+  background: var(--fill);
+}
+.upload-tasks > button strong {
+  color: var(--ink);
+}
+.upload-tasks > button svg:first-child,
+.transfer-stage {
   color: var(--accent);
+}
+.upload-tasks .spacer {
+  font-variant-numeric: tabular-nums;
+}
+.transfer-list {
+  width: min(360px, calc(100vw - 2 * var(--gut) - 2px));
+  max-height: min(350px, 40dvh - 34px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.transfer-list:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+}
+.transfer {
+  flex: none;
+  padding: 0 14px 8px;
+  border-top: 1px solid var(--border);
+}
+.transfer[data-complete='true'] {
+  order: 1;
+}
+.transfer .line {
+  gap: 7px;
+}
+.transfer-heading {
+  margin-right: -7px;
+  min-height: 36px;
+}
+.transfer-heading small {
+  margin-right: auto;
+}
+.transfer-heading .button {
+  height: 32px;
+  font-size: 12px;
+}
+.transfer-photo {
+  padding: 6px 0;
+}
+.transfer-photo .line {
+  color: var(--muted);
+}
+.transfer-name {
+  color: var(--ink);
+  /* Truncate the folder first, keeping the filename suffix and extension. */
+  direction: rtl;
+  text-align: left;
+}
+.transfer-stage {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.transfer-photo[data-state='waiting'] .transfer-stage,
+.transfer-photo[data-state='uploaded'] .transfer-stage,
+.transfer-photo[data-state='queued'] .transfer-stage {
+  color: var(--muted);
+}
+.transfer-photo[data-state='failed'] .transfer-stage {
+  color: var(--danger);
+}
+.transfer-photo progress {
+  margin-top: 6px;
+  height: 3px;
+}
+.transfer-photo .error-text {
+  padding-left: 23px;
+  margin-top: 3px;
+  font-size: 12px;
+}
+@media (max-width: 1100px) {
+  .studio:has(.upload-tasks) + .notice {
+    top: calc(var(--top) + 10px);
+    bottom: auto;
+  }
 }
 .page-scroll {
   padding: 0 var(--gut) 60px;

@@ -1,13 +1,16 @@
+import { queryOptions, useQueries } from '@tanstack/react-query'
 import type { FormEvent } from 'react'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 
-import { notify, requireAuth, update } from './api'
-import { bytes, errorText, t, tags } from './i18n'
+import { api, notify, report, requireAuth, sendTask, update, useJobs } from './api'
+import { bytes, errorText, t } from './i18n'
+import type { IconName } from './icons'
+import type { UploadPhoto } from './multipart'
+import { baseName, photoProgress, uploadBody, video } from './multipart'
+import type { Job } from './types'
 import { Button, Field, Modal, SymbolIcon, Tool } from './ui'
 
 const formats = '.jpg,.jpeg,.png,.webp,.avif,.heic,.heif,.hif,.tiff,.tif,.gif,.bmp,.mov,.mp4'
-const video = (name: string) => /\.(?:mov|mp4)$/i.test(name)
-const baseName = (name: string) => name.slice(0, name.lastIndexOf('.'))
 
 function validate(files: File[], limit: number) {
   if (files.some(f => !f.size || f.size > limit)) {
@@ -26,7 +29,7 @@ function validate(files: File[], limit: number) {
     return t('error.bad_filename')
   }
   const photos = new Set(files.filter(f => !video(f.name)).map(f => baseName(f.name)))
-  if (files.some(f => video(f.name) && !photos.has(baseName(f.name)))) {
+  if (files.some(f => video(f.name) && !photos.delete(baseName(f.name)))) {
     return t('error.unpaired_video')
   }
   return ''
@@ -68,12 +71,12 @@ async function thumbnail(file: File, canvas: HTMLCanvasElement) {
   }
 }
 
-function Preview({ file, limit, busy }: { file: File, limit: number, busy: boolean }) {
+function Preview({ file, limit }: { file: File, limit: number }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const [state, setState] = useState<'auto' | 'deferred' | 'requested' | 'ready' | 'failed'>('auto')
   useEffect(() => {
     const canvas = canvasRef.current
-    if (busy || !canvas || !window.createImageBitmap || (state !== 'auto' && state !== 'requested')) {
+    if (!canvas || !window.createImageBitmap || (state !== 'auto' && state !== 'requested')) {
       return
     }
     let visible = false
@@ -112,7 +115,7 @@ function Preview({ file, limit, busy }: { file: File, limit: number, busy: boole
       visible = false
       observer.disconnect()
     }
-  }, [file, state, busy])
+  }, [file, state])
   return (
     <div className="file-icon">
       {file.size <= limit && (file.type.startsWith('image/') || /\.(?:png|tiff?)$/i.test(file.name)) && (
@@ -123,7 +126,6 @@ function Preview({ file, limit, busy }: { file: File, limit: number, busy: boole
           icon="eye"
           label={`${t('upload.preview')} ${file.name}`}
           busy={state === 'requested'}
-          disabled={busy}
           onClick={() => setState('requested')}
         />
       ) : (
@@ -133,74 +135,38 @@ function Preview({ file, limit, busy }: { file: File, limit: number, busy: boole
   )
 }
 
-export function Upload({ initial, limit, close }: { initial: File[], limit: number, close: () => void }) {
-  const [entries, setEntries] = useState(() => initial.map((file, id) => ({ file, id })))
-  const nextIdRef = useRef(initial.length)
+export type UploadDraft = { files: File[], folder?: string, tags?: string }
+
+type DialogProps = {
+  initial: UploadDraft
+  limit: number
+  close: () => void
+  start: (files: File[], values: FormData) => void
+}
+
+// Progress events from earlier uploads shouldn't revalidate or redraw the next batch.
+const UploadDialog = memo(function UploadDialog({ initial, limit, close, start }: DialogProps) {
+  const [entries, setEntries] = useState(() => initial.files.map((file, id) => ({ file, id })))
+  const nextIdRef = useRef(initial.files.length)
   const files = entries.map(entry => entry.file)
-  const [failure, setFailure] = useState('')
-  const [progress, setProgress] = useState<number>()
   const [highlight, setHighlight] = useState(false)
   const pickerRef = useRef<HTMLInputElement>(null)
-  const requestRef = useRef<XMLHttpRequest>(null)
-  const busy = progress !== undefined
   const problem = validate(files, limit)
   function add(incoming: FileList | null) {
-    if (!incoming || busy) {
+    if (!incoming) {
       return
     }
     const batch = Array.from(incoming, file => ({ file, id: nextIdRef.current++ }))
-    setFailure('')
     setEntries(previous => [...previous, ...batch])
   }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (problem || busy || !files.length) {
-      return
+    if (!problem && files.length) {
+      start(files, new FormData(event.currentTarget))
     }
-    const values = new FormData(event.currentTarget)
-    values.set('tags', JSON.stringify(tags(String(values.get('tags')))))
-    values.set(
-      'folder',
-      String(values.get('folder'))
-        .trim()
-        .replace(/^\/+|\/+$/g, ''),
-    )
-    files.forEach(file => values.append('files', file, file.name))
-    const xhr = new XMLHttpRequest()
-    requestRef.current = xhr
-    setProgress(0)
-    setFailure('')
-    xhr.open('POST', '/api/admin/uploads')
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) {
-        setProgress(Math.floor((100 * event.loaded) / event.total))
-      }
-    }
-    xhr.onabort = () => setProgress(undefined)
-    xhr.onerror = () => {
-      setProgress(undefined)
-      setFailure(t('error.network'))
-    }
-    xhr.responseType = 'json'
-    xhr.onload = () => {
-      if (xhr.status === 401) {
-        requireAuth()
-        return
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        update('jobs')
-        notify(t('upload.queued'))
-        close()
-      }
-      else {
-        setProgress(undefined)
-        setFailure(xhr.status === 413 ? t('upload.maxBatch') : errorText(xhr.response?.error || 'internal'))
-      }
-    }
-    xhr.send(values)
   }
   return (
-    <Modal title={t('upload.heading')} close={close} locked={busy} variant="upload-dialog">
+    <Modal title={t('upload.heading')} close={close} variant="upload-dialog">
       <form
         onSubmit={submit}
         onDragOver={(e) => {
@@ -242,24 +208,20 @@ export function Upload({ initial, limit, close }: { initial: File[], limit: numb
             <div className="list-heading">
               <strong>{t('upload.total', files.length)}</strong>
               <small>{bytes(files.reduce((n, f) => n + f.size, 0))}</small>
-              <Button kind="quiet" icon="add" disabled={busy} onClick={() => pickerRef.current?.click()}>
+              <Button kind="quiet" icon="add" onClick={() => pickerRef.current?.click()}>
                 {t('upload.more')}
               </Button>
             </div>
             <div className="file-list">
               {entries.map(({ file, id }) => (
                 <div className="file-row" key={id}>
-                  <Preview file={file} limit={limit} busy={busy} />
+                  <Preview file={file} limit={limit} />
                   <strong title={file.name}>{file.name}</strong>
                   <small>{bytes(file.size)}</small>
                   <Tool
                     label={t('common.remove')}
                     icon="close"
-                    disabled={busy}
-                    onClick={() => {
-                      setEntries(entries.filter(entry => entry.id !== id))
-                      setFailure('')
-                    }}
+                    onClick={() => setEntries(entries.filter(entry => entry.id !== id))}
                   />
                 </div>
               ))}
@@ -269,42 +231,317 @@ export function Upload({ initial, limit, close }: { initial: File[], limit: numb
         <p className="help">{t('upload.pair')}</p>
         <div className="pair">
           <Field label={t('upload.folder')}>
-            <input name="folder" placeholder={t('upload.folderHint')} disabled={busy} />
+            <input name="folder" placeholder={t('upload.folderHint')} defaultValue={initial.folder} />
           </Field>
           <Field label={t('photo.tags')}>
-            <input name="tags" placeholder={t('photo.tagsHint')} disabled={busy} />
+            <input name="tags" placeholder={t('photo.tagsHint')} defaultValue={initial.tags} />
           </Field>
         </div>
         <div className="tip">
           <SymbolIcon name="information" size={16} />
           {t('upload.warning')}
         </div>
-        {(problem || failure) && (
+        {problem && (
           <p className="error-text" role="alert">
-            {problem || failure}
+            {problem}
           </p>
         )}
-        {busy && (
-          <div className="transfer">
-            <div>
-              <span>{t('upload.stay')}</span>
-              <strong>
-                {progress}
-                %
-              </strong>
-            </div>
-            <progress max={100} value={progress} />
-          </div>
-        )}
         <div className="modal-actions">
-          <Button kind="quiet" onClick={() => (busy ? requestRef.current?.abort() : close())}>
-            {t(busy ? 'upload.cancel' : 'common.cancel')}
+          <Button kind="quiet" onClick={close}>
+            {t('common.cancel')}
           </Button>
-          <Button type="submit" kind="primary" icon="upload" busy={busy} disabled={!!problem || files.length === 0}>
-            {t(busy ? 'upload.pending' : 'upload.publish')}
+          <Button type="submit" kind="primary" icon="upload" disabled={!!problem || files.length === 0}>
+            {t('upload.publish')}
           </Button>
         </div>
       </form>
     </Modal>
+  )
+})
+
+type RequestState = {
+  draft: UploadDraft
+  xhr: XMLHttpRequest
+  sent: number
+  error?: string
+}
+
+type Transfer = {
+  id: number
+  photos: UploadPhoto[]
+  size: number
+} & ({ request: RequestState, job?: never } | { job: string, request?: never })
+
+type ServerPhoto = { state: 'queued' | 'processing' | 'saving' | 'failed', error?: string | null }
+type UploadStatus = {
+  state: Job['state']
+  // The server removes each successfully saved photo from the pending set.
+  pending: Record<number, ServerPhoto>
+}
+const completed: UploadStatus = { state: 'done', pending: {} }
+type ListedState = Job['state'] | 'missing' | undefined
+
+function statusQuery({ id, job }: Transfer, listed: ListedState) {
+  return queryOptions({
+    queryKey: ['uploads', job ?? id],
+    // The jobs feed already tells us when a waiting or failed batch starts.
+    // Only poll the worker for individual stages while that batch is active.
+    enabled: ({ state: { data } }) => !!job && listed !== 'missing' && listed !== 'done' && data?.state !== 'done'
+      && (!data || data.state === 'running' || data.state !== listed),
+    queryFn: () => api<UploadStatus>(`uploads/${job}`),
+    gcTime: 0,
+    staleTime: 0,
+    refetchInterval: ({ state }) => {
+      if (state.data?.state === 'running') {
+        return 600
+      }
+      // A long queue may extend beyond the most recent 100 jobs.
+      return state.data?.state === 'queued' ? 2000 : false
+    },
+  })
+}
+
+type PhotoProgress = {
+  state: 'waiting' | 'uploading' | 'uploaded' | 'done' | ServerPhoto['state']
+  percent?: number
+  error?: string | null
+}
+function progressFor(photo: UploadPhoto, request?: RequestState, status?: UploadStatus): PhotoProgress {
+  if (request?.error) {
+    return { state: 'failed' }
+  }
+  if (request) {
+    const { started, percent } = photoProgress(photo, request.sent)
+    return { state: !started ? 'waiting' : percent < 100 ? 'uploading' : 'uploaded', percent }
+  }
+  return status ? status.pending[photo.index] ?? { state: 'done' } : { state: 'uploaded', percent: 100 }
+}
+
+const priority = { processing: 0, saving: 0, uploading: 0, failed: 1, waiting: 2, queued: 2, uploaded: 3, done: 4 }
+const stageIcons: Partial<Record<PhotoProgress['state'], IconName>> = {
+  queued: 'sandglass',
+  processing: 'loading',
+  saving: 'save',
+  done: 'check-circle',
+  failed: 'alert',
+}
+
+// Most rows are unchanged between XHR progress events, even in a 200-file batch.
+const PhotoRow = memo(function PhotoRow({ photo, state, percent, error }: PhotoProgress & { photo: UploadPhoto }) {
+  const icon = stageIcons[state]
+  const label = state === 'done' || state === 'failed' || state === 'queued' ? t(`jobs.${state}`) : t(`upload.${state}`)
+  return (
+    <div className="transfer-photo" data-state={state} role="group" aria-label={photo.name} aria-description={label}>
+      <div className="line">
+        <SymbolIcon name={photo.companion ? 'live-photo' : 'pic'} size={16} />
+        <span className="transfer-name" title={photo.name}><bdi>{photo.name}</bdi></span>
+        <span className="transfer-stage">
+          {icon && <SymbolIcon name={icon} size={14} />}
+          {label}{state === 'uploading' && ` ${percent}%`}
+        </span>
+      </div>
+      {percent !== undefined && <progress aria-label={photo.name} max={100} value={percent} />}
+      {error && <p className="error-text">{errorText(error)}</p>}
+    </div>
+  )
+})
+
+type TaskProps = {
+  tasks: Transfer[]
+  retry: (batch: UploadDraft) => void
+  remove: (id: number) => void
+}
+
+function TransferActions({ task, listed, status, autoHide, retry, remove }: Omit<TaskProps, 'tasks'> & {
+  task: Transfer
+  listed: ListedState
+  status?: UploadStatus
+  autoHide: boolean
+}) {
+  const [busy, setBusy] = useState(false)
+  const seen = useRef(false)
+  const { id, request, job } = task
+  useEffect(() => {
+    // An accepted upload may arrive before the next jobs refresh. Only drop a
+    // missing job after it was listed (discarded task or a library switch).
+    if (listed === 'missing' && seen.current) {
+      remove(id)
+      return
+    }
+    if (listed && listed !== 'missing') {
+      seen.current = true
+    }
+    if (!autoHide || status?.state !== 'done') {
+      return
+    }
+    const timer = window.setTimeout(() => remove(id), 2500)
+    return () => window.clearTimeout(timer)
+  }, [id, listed, status?.state, autoHide, remove])
+  async function retryJob() {
+    setBusy(true)
+    try {
+      await sendTask(`jobs/${job}/retry`)
+    }
+    catch (e) {
+      report(e)
+    }
+    finally {
+      setBusy(false)
+    }
+  }
+  if (request && !request.error) {
+    return (
+      <Button kind="quiet" onClick={() => request.xhr.abort()}>
+        {t('upload.cancel')}
+      </Button>
+    )
+  }
+  return (
+    <>
+      {(request?.error || status?.state === 'failed') && (
+        <Button kind="quiet" busy={busy} icon="refresh-2" onClick={() => request ? retry(request.draft) : void retryJob()}>
+          {t('common.retry')}
+        </Button>
+      )}
+      <Tool label={t(request ? 'common.remove' : 'upload.hide')} icon="close" onClick={() => remove(id)} />
+    </>
+  )
+}
+
+function UploadTasks({ tasks, retry, remove }: TaskProps) {
+  const [expanded, setExpanded] = useState(true)
+  const { data: jobs, error } = useJobs()
+  // A truncated or unavailable list cannot tell us whether a job still exists.
+  const absent = jobs && !error && jobs.length < 100 ? 'missing' : undefined
+  const states = tasks.map(task => jobs?.find(job => job.id === task.job)?.state ?? absent)
+  const results = useQueries({
+    queries: tasks.map((task, i) => statusQuery(task, states[i])),
+  })
+  const statuses = results.map((result, i) => states[i] === 'done' ? completed : result.data)
+  const sending = tasks.some(task => task.request && !task.request.error)
+  // Keep completed batches in the count until the other batches finish.
+  const processing = tasks.some((task, i) => {
+    const state = statuses[i]?.state
+    return task.job && !results[i].error && state !== 'done' && state !== 'failed'
+  })
+  let total = 0
+  let uploaded = 0
+  let failed = 0
+  const batches = tasks.map((task, i) => {
+    const result = results[i]
+    const status = statuses[i]
+    const rows = task.photos.map((photo) => {
+      const progress = progressFor(photo, task.request, status)
+      total++
+      // A photo can finish transferring long before the batch is accepted.
+      if (!task.request || progress.percent === 100) uploaded++
+      if (progress.state === 'failed') failed++
+      return { photo, progress }
+    })
+    // Keep current work in view even in a large batch, preserving selection order within each stage.
+    rows.sort((a, b) => priority[a.progress.state] - priority[b.progress.state])
+    return (
+      <div className="transfer" key={task.id} data-complete={status?.state === 'done'}>
+        <div className="line transfer-heading">
+          <small>
+            {tasks.length > 1 && `${t(task.photos.length === 1 ? 'grid.totalOne' : 'grid.total', task.photos.length)} · `}
+            {bytes(task.size)}
+          </small>
+          <TransferActions
+            task={task}
+            listed={states[i]}
+            status={status}
+            autoHide={!sending && !processing}
+            retry={retry}
+            remove={remove}
+          />
+        </div>
+        {task.request?.error && <p className="error-text" role="alert">{task.request.error}</p>}
+        {result.error && status?.state !== 'done' && (
+          <div className="line error-text" role="alert">
+            {result.error.message}
+            <Tool icon="refresh-2" label={t('common.retry')} onClick={() => void result.refetch()} />
+          </div>
+        )}
+        {rows.map(({ photo, progress }) => <PhotoRow key={photo.index} photo={photo} {...progress} />)}
+      </div>
+    )
+  })
+  return (
+    <section className="upload-tasks" aria-label={t('upload.tasks')}>
+      <button
+        type="button"
+        className="line"
+        aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}
+        title={sending ? t('upload.stay') : undefined}
+      >
+        <SymbolIcon name={processing && !sending ? 'loading' : 'upload'} />
+        <strong>{t('upload.tasks')}</strong>
+        <span className="spacer" title={t('upload.uploaded')}>{uploaded} / {total}</span>
+        {failed > 0 && <span className="red">{t('jobs.failedCount', failed)}</span>}
+        <SymbolIcon name={expanded ? 'down' : 'up'} />
+      </button>
+      <div className="transfer-list" hidden={!expanded}>{batches}</div>
+    </section>
+  )
+}
+
+type UploadProps = {
+  draft?: UploadDraft
+  limit: number
+  select: (draft?: UploadDraft) => void
+}
+
+export function Uploads({ draft, limit, select }: UploadProps) {
+  const [tasks, setTasks] = useState<Transfer[]>([])
+  const nextId = useRef(0)
+  const close = useCallback(() => select(), [select])
+  const remove = useCallback((id: number) => {
+    setTasks(current => current.filter(task => task.id !== id))
+  }, [])
+  const start = useCallback((files: File[], values: FormData) => {
+    const folder = String(values.get('folder')).trim().replace(/^\/+|\/+$/g, '')
+    const batch = { files, folder, tags: String(values.get('tags')) }
+    const { body, photos } = uploadBody(files, folder, batch.tags)
+    const id = nextId.current++
+    const info = { id, photos, size: files.reduce((total, file) => total + file.size, 0) }
+    const xhr = new XMLHttpRequest()
+    const request = { draft: batch, xhr, sent: 0 }
+    function change(next: Transfer) {
+      setTasks(current => current.map(task => task.id === id ? next : task))
+    }
+    function fail(error: string) {
+      change({ ...info, request: { ...request, error } })
+    }
+    xhr.open('POST', '/api/admin/uploads')
+    xhr.responseType = 'json'
+    xhr.upload.onprogress = event => change({ ...info, request: { ...request, sent: event.loaded } })
+    xhr.onabort = () => remove(id)
+    xhr.onerror = () => fail(t('error.network'))
+    xhr.onload = () => {
+      if (xhr.status === 401) {
+        requireAuth()
+        return
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.id) {
+        // Release the File objects once the server has the batch.
+        change({ ...info, job: xhr.response.id })
+        update('jobs')
+      }
+      else {
+        fail(xhr.status === 413 ? t('upload.maxBatch') : errorText(xhr.response?.error || 'internal'))
+      }
+    }
+    // Keep a failed batch until its replacement is submitted, even if the user cancels editing.
+    setTasks(current => [{ ...info, request }, ...current.filter(task => task.request?.draft !== draft)])
+    xhr.send(body)
+    close()
+  }, [draft, close, remove])
+  return (
+    <>
+      {draft && <UploadDialog initial={draft} limit={limit} close={close} start={start} />}
+      {tasks.length > 0 && <UploadTasks tasks={tasks} retry={select} remove={remove} />}
+    </>
   )
 }

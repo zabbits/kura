@@ -1273,6 +1273,11 @@ async fn failed_batch_retries_only_unfinished_photos() {
     assert_eq!(job["total"], 3);
     assert_eq!(job["failed"], 1);
     let id = job["id"].as_str().unwrap();
+    let status = format!("{STUDIO}uploads/{id}");
+    assert_eq!(
+        site.get(&status).await,
+        json!({"state":"failed","pending":{"1":{"state":"failed","error":"duplicate"}}})
+    );
     let staging = site.root.path().join("data/staging").join(id);
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 1);
     let before = site.manifest().await;
@@ -1297,6 +1302,10 @@ async fn failed_batch_retries_only_unfinished_photos() {
         .await;
     let result = site.task(retry, true).await;
     assert_eq!(result["total"], 1);
+    assert_eq!(
+        site.get(&status).await,
+        json!({"state":"done","pending":{}})
+    );
     let after = site.manifest().await;
     let entries = after["data"].as_array().unwrap();
     assert_eq!(entries.len(), 3);

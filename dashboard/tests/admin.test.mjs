@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 // eslint-disable-next-line test/no-import-node-test -- This standalone dashboard uses node --test.
@@ -37,11 +37,18 @@ async function dashboard(t, env = {}) {
   return { browser, page, url, admin, dir }
 }
 
-async function publish(page) {
+async function upload(page, { files = fixture, folder = '', tags = 'Test' } = {}) {
   await page.locator('.top-actions .primary').click()
-  await page.locator('input[type=file]').setInputFiles(fixture)
-  await page.locator('.upload-dialog input[name=tags]').fill('Test')
+  await page.locator('input[type=file]').setInputFiles(files)
+  if (folder) {
+    await page.locator('.upload-dialog input[name=folder]').fill(folder)
+  }
+  await page.locator('.upload-dialog input[name=tags]').fill(tags)
   await page.locator('.upload-dialog .primary').click()
+}
+
+async function publish(page) {
+  await upload(page)
   await page.waitForFunction(() => document.querySelector('.picture img')?.naturalWidth > 0)
 }
 
@@ -59,6 +66,239 @@ it('keeps one set of actions in an empty library and shows search after the firs
   assert.ok(await search.isVisible())
   await page.getByRole('button', { name: 'Reset', exact: true }).click()
   await page.locator('.picture').waitFor()
+})
+
+it('allows more uploads while earlier batches transfer and keeps the next selection open', async (t) => {
+  const { page, admin, dir } = await dashboard(t)
+  await page.clock.install()
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  const gates = [first, second]
+  await page.route(`${admin}/uploads`, async (route) => {
+    await gates.shift().promise
+    await route.continue()
+  })
+  const panel = page.getByRole('region', { name: 'Uploads' })
+  const dialog = page.locator('.upload-dialog')
+  const files = [fixture, join(root, 'tests/fixtures/stripes.webp')]
+  await upload(page, { files, folder: '/first/', tags: 'Travel' })
+  await panel.getByRole('progressbar', { name: 'first/stripes.png' }).waitFor()
+  assert.ok(await panel.getByRole('progressbar', { name: 'first/stripes.webp' }).isVisible())
+  assert.ok(await panel.getByText('0 / 2').isVisible())
+  assert.equal(await page.locator('.scrim').count(), 0)
+  await page.getByRole('button', { name: 'Activity' }).click()
+  await upload(page, { folder: 'second', tags: 'Portrait' })
+  await panel.getByRole('progressbar', { name: 'second/stripes.png' }).waitFor()
+  assert.equal(await panel.getByRole('progressbar').count(), 3)
+  for (const [width, height] of [[1280, 720], [320, 568], [568, 320]]) {
+    await page.setViewportSize({ width, height })
+    const box = await panel.boundingBox()
+    const right = width - box.x - box.width
+    const bottom = height - box.y - box.height
+    assert.ok(box.x > 0 && right > 0 && right < 40)
+    assert.ok(box.y > height / 2 && bottom > 0 && bottom < 40)
+  }
+  const toggle = panel.getByRole('button', { name: /Uploads/ })
+  await toggle.click()
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+  second.resolve()
+  await page.locator('.job .state.done').waitFor()
+  await panel.locator('.transfer-photo[data-state="done"]').waitFor({ state: 'attached' })
+  // A finished batch must stay counted past the auto-hide delay while the other is sending.
+  await page.clock.fastForward(3000)
+  assert.ok(await panel.getByText('1 / 3').isVisible())
+  await toggle.click()
+  assert.equal(await panel.getByRole('progressbar').count(), 2)
+  assert.ok(await panel.getByText('1 / 3').isVisible())
+  assert.ok(await panel.getByText('first/stripes.png').isVisible())
+
+  await page.evaluate(() => {
+    const dataTransfer = new DataTransfer()
+    dataTransfer.items.add(new File(['next'], 'next.png', { type: 'image/png' }))
+    window.dispatchEvent(new DragEvent('drop', { dataTransfer }))
+  })
+  await dialog.locator('input[name=folder]').fill('third')
+  first.resolve()
+  await page.locator('.upload-tasks').waitFor({ state: 'detached' })
+  assert.ok(await dialog.getByText('next.png').isVisible())
+  assert.equal(await dialog.locator('input[name=folder]').inputValue(), 'third')
+  await page.keyboard.press('Escape')
+  await page.locator('.job .state.done').nth(1).waitFor()
+  const { items } = await (await page.request.get(`${admin}/photos`)).json()
+  assert.deepEqual(Object.fromEntries(items.map(p => [p.s3Key, p.tags])), {
+    'first/stripes.png': ['first', 'Travel'],
+    'first/stripes.webp': ['first', 'Travel'],
+    'second/stripes.png': ['second', 'Portrait'],
+  })
+  assert.deepEqual(await readFile(join(dir, 'photos/first/stripes.png')), await readFile(fixture))
+})
+
+it('measures each photo in a single multipart request and counts the paired video only once', async (t) => {
+  const { page, admin, dir } = await dashboard(t)
+  const movie = Buffer.from('\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41')
+  const image = await readFile(fixture)
+  const webp = await readFile(join(root, 'tests/fixtures/stripes.webp'))
+  // Pause just before sending so the browser cannot skip intermediate events for the tiny fixtures.
+  await page.evaluate(() => {
+    const send = XMLHttpRequest.prototype.send
+    XMLHttpRequest.prototype.send = function (body) {
+      XMLHttpRequest.prototype.send = send
+      window.bodyBytes = body.arrayBuffer().then(bytes => Array.from(new Uint8Array(bytes)))
+      window.progress = loaded => this.upload.dispatchEvent(new ProgressEvent('progress', {
+        lengthComputable: true, loaded, total: body.size,
+      }))
+      window.resume = () => send.call(this, body)
+    }
+  })
+  await upload(page, {
+    files: [
+      { name: '海.MOV', mimeType: 'video/quicktime', buffer: movie },
+      { name: '海.png', mimeType: 'image/png', buffer: image },
+      { name: 'sky.webp', mimeType: 'image/webp', buffer: webp },
+    ],
+    folder: '旅行',
+    tags: '日出',
+  })
+  const panel = page.getByRole('region', { name: 'Uploads' })
+  const live = panel.getByRole('group', { name: '旅行/海.png' })
+  const sky = panel.getByRole('group', { name: '旅行/sky.webp' })
+  assert.equal(await panel.getByRole('group').count(), 2)
+  const body = Buffer.from(await page.evaluate(() => window.bodyBytes))
+  const middle = (movie.length + image.length) / 2
+  await page.evaluate(n => window.progress(n), body.indexOf(image) + middle - movie.length)
+  await live.locator('progress[value="50"]').waitFor()
+  assert.equal(await sky.getByRole('progressbar').getAttribute('value'), '0')
+  assert.ok(await live.getByText('Uploading 50%', { exact: true }).isVisible())
+  assert.ok(await sky.getByText('Waiting', { exact: true }).isVisible())
+  assert.ok(await panel.getByText('0 / 2').isVisible())
+  const toggle = panel.getByRole('button', { name: /Uploads/ })
+  await toggle.click()
+  await page.evaluate(n => window.progress(n), body.indexOf(image) + image.length)
+  await panel.getByText('1 / 2').waitFor()
+  await page.evaluate(n => window.progress(n), body.indexOf(webp) + webp.length / 2)
+  await toggle.click()
+  await sky.locator('progress[value="50"]').waitFor()
+  assert.ok(await panel.getByText('1 / 2').isVisible())
+  assert.equal(await live.getByRole('progressbar').getAttribute('value'), '100')
+  assert.ok(await live.getByText('Uploaded', { exact: true }).isVisible())
+  assert.ok(await sky.getByText('Uploading 50%', { exact: true }).isVisible())
+  await page.evaluate(n => window.progress(n), body.indexOf(webp) + webp.length)
+  await panel.getByText('2 / 2').waitFor()
+  await page.evaluate(() => window.resume())
+  await panel.locator('.transfer-photo[data-state="done"]').nth(1).waitFor()
+  assert.ok(await panel.getByText('2 / 2').isVisible())
+  assert.deepEqual(await readFile(join(dir, 'photos/旅行/海.MOV')), movie)
+  const jobs = await (await page.request.get(`${admin}/jobs`)).json()
+  assert.equal(jobs.length, 1)
+  assert.equal(jobs[0].total, 2)
+})
+
+it('matches queued, processing, saving and completed photos by their original positions', async (t) => {
+  const { page, admin } = await dashboard(t)
+  // Saving to local disk is often faster than one refresh. Hold a snapshot of all stages.
+  await page.route(`${admin}/uploads`, route => route.fulfill({ status: 202, json: { id: 'snapshot' } }))
+  await page.route(`${admin}/jobs`, route => route.fulfill({
+    json: [{ id: 'snapshot', kind: 'upload', state: 'running', done: 1, failed: 0, total: 4 }],
+  }))
+  await page.route(`${admin}/uploads/snapshot`, route => route.fulfill({
+    json: {
+      state: 'running',
+      pending: { 1: { state: 'saving' }, 2: { state: 'processing' }, 3: { state: 'queued' } },
+    },
+  }))
+  const buffer = await readFile(fixture)
+  const stages = ['Completed', 'Saving', 'Processing', 'Queued']
+  await upload(page, {
+    files: stages.map((_, i) => ({ name: `photo-${i}.png`, mimeType: 'image/png', buffer })),
+  })
+  const panel = page.getByRole('region', { name: 'Uploads' })
+  await panel.locator('.transfer-photo[data-state="saving"]').waitFor()
+  assert.ok(await panel.getByText('4 / 4').isVisible())
+  for (const [i, label] of stages.entries()) {
+    const row = panel.getByRole('group', { name: `photo-${i}.png` })
+    assert.ok(await row.getByText(label, { exact: true }).isVisible())
+    assert.equal(await row.getAttribute('aria-description'), label)
+    assert.ok(await row.locator('.transfer-stage svg').isVisible())
+  }
+  assert.equal(await panel.getByRole('progressbar').count(), 0)
+})
+
+it('shows the failed photo and retries processing without re-uploading the batch', async (t) => {
+  const { page, admin, dir } = await dashboard(t)
+  const conflict = join(dir, 'photos/stripes.webp')
+  await writeFile(conflict, 'existing file')
+  let posts = 0
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && request.url() === `${admin}/uploads`) posts++
+  })
+  await upload(page, { files: [fixture, join(root, 'tests/fixtures/stripes.webp')] })
+  const panel = page.getByRole('region', { name: 'Uploads' })
+  const first = panel.getByRole('group', { name: 'stripes.png' })
+  const second = panel.getByRole('group', { name: 'stripes.webp' })
+  await second.getByText('A different file already exists at this path.').waitFor()
+  assert.ok(await first.getByText('Completed', { exact: true }).isVisible())
+  assert.ok(await second.getByText('Failed', { exact: true }).isVisible())
+  assert.ok(await panel.getByText('2 / 2').isVisible())
+  assert.ok(await panel.getByText('1 failed').isVisible())
+  await rm(conflict)
+  await panel.getByRole('button', { name: 'Retry' }).click()
+  await panel.locator('.transfer-photo[data-state="done"]').nth(1).waitFor()
+  assert.ok(await panel.getByText('2 / 2').isVisible())
+  assert.equal(await panel.getByText('1 failed').count(), 0)
+  await page.locator('.picture').nth(1).waitFor()
+  assert.equal(posts, 1)
+})
+
+it('stops tracking an upload discarded in Activity', async (t) => {
+  const { page, admin } = await dashboard(t)
+  const errors = []
+  page.on('response', (response) => {
+    if (response.url().startsWith(`${admin}/uploads/`) && !response.ok()) errors.push(response.status())
+  })
+  await upload(page, { files: { name: 'broken.png', mimeType: 'image/png', buffer: Buffer.from('broken') } })
+  const panel = page.getByRole('region', { name: 'Uploads' })
+  await panel.getByText('Image could not be decoded.').waitFor()
+  await page.getByRole('button', { name: 'Activity' }).click()
+  await page.getByRole('button', { name: 'Discard task' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Dismiss' }).click()
+  await page.locator('.upload-tasks').waitFor({ state: 'detached' })
+  assert.deepEqual(errors, [])
+})
+
+it('can stop one upload and correct a failed batch without reselecting its files', async (t) => {
+  const { page, admin } = await dashboard(t)
+  const gate = Promise.withResolvers()
+  await page.route(`${admin}/uploads`, async (route) => {
+    await gate.promise
+    await route.abort()
+  }, { times: 1 })
+  await upload(page, { folder: 'slow' })
+  await upload(page, { folder: '.hidden', tags: 'Travel, Test' })
+  const panel = page.getByRole('region', { name: 'Uploads' })
+  await panel.getByRole('alert').filter({ hasText: /relative path/ }).waitFor()
+  const stopped = page.waitForEvent('requestfailed', request => request.url() === `${admin}/uploads`)
+  await panel.getByRole('button', { name: 'Stop upload' }).click()
+  await stopped
+  gate.resolve()
+  await panel.getByText('slow/stripes.png').waitFor({ state: 'detached' })
+  const retry = panel.getByRole('button', { name: 'Retry' })
+  await retry.click()
+  await page.keyboard.press('Escape')
+  await retry.click()
+  const dialog = page.locator('.upload-dialog')
+  assert.ok(await dialog.getByText('stripes.png').isVisible())
+  assert.equal(await dialog.locator('input[name=tags]').inputValue(), 'Travel, Test')
+  const folder = dialog.locator('input[name=folder]')
+  assert.equal(await folder.inputValue(), '.hidden')
+  await folder.fill('fixed')
+  await dialog.locator('.primary').click()
+  await page.locator('.picture').waitFor()
+  await panel.locator('.transfer-photo[data-state="done"]').waitFor()
+  await panel.getByRole('button', { name: 'Hide batch progress' }).click()
+  assert.equal(await panel.count(), 0)
+  const { items } = await (await page.request.get(`${admin}/photos`)).json()
+  assert.equal(items[0].s3Key, 'fixed/stripes.png')
+  assert.deepEqual(items[0].tags, ['fixed', 'Travel', 'Test'])
 })
 
 it('limits thumbnail decodes, skips removed rows and uploads the original file', async (t) => {
