@@ -104,13 +104,23 @@ export type Photo = {
 export type Photos = { items: Photo[], more: boolean }
 export type Job = {
   id: string
-  kind: 'upload' | 'sync' | 'delete' | 'rebuild'
+  kind: 'upload' | 'process' | 'sync' | 'delete' | 'rebuild'
+  uploadId?: string
+  hasFiles: boolean
   state: 'queued' | 'running' | 'done' | 'failed'
   done: number
   total: number
   failed: number
   message: string
   created: number
+  updated: number
+}
+
+export type JobFile = {
+  idx: number
+  key: string
+  state: 'queued' | 'storing' | 'stored' | 'processing' | 'saving' | 'done' | 'failed'
+  error: string | null
   updated: number
 }
 

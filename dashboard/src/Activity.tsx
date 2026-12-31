@@ -1,14 +1,62 @@
-import { useInfiniteQuery } from '@tanstack/react-query'
+import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { useState } from 'react'
 
 import { active, api, report, sendTask, update, useJobs } from './api'
-import { date, errorText, t } from './i18n'
+import { date, errorText, locale, t } from './i18n'
 import type { IconName } from './icons'
-import type { Comments, Job } from './types'
+import type { Comments, Job, JobFile } from './types'
 import type { Question } from './ui'
 import { Button, Empty, Failure, Loader, SymbolIcon, Tool } from './ui'
 
 type Props = { ask: (q: Question) => void }
-const icons: Record<Job['kind'], IconName> = { upload: 'upload', sync: 'refresh-2', rebuild: 'pic', delete: 'delete-2' }
+const icons: Record<Job['kind'], IconName> = {
+  upload: 'upload',
+  process: 'pic',
+  sync: 'refresh-2',
+  rebuild: 'refresh-2',
+  delete: 'delete-2',
+}
+
+const clock = new Intl.DateTimeFormat(locale, { timeStyle: 'medium', hour12: false })
+
+function PhotoDetails({ job }: { job: Job }) {
+  const [open, setOpen] = useState(false)
+  const { data, error, refetch } = useQuery({
+    queryKey: ['job-files', job.id, job.state],
+    queryFn: () => api<JobFile[]>(`jobs/${job.id}/files`),
+    enabled: open,
+    staleTime: 0,
+    placeholderData: keepPreviousData,
+    refetchInterval: active(job) ? 1000 : false,
+  })
+  return (
+    <details className="job-files" onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary>{t('jobs.files')}</summary>
+      {error && <Failure error={error} retry={() => void refetch()} />}
+      {open && !error && !data && <Loader />}
+      {open && data && (
+        <ul>
+          {data.map(file => {
+            const { state } = file
+            const label = state === 'done' || state === 'queued' || state === 'failed'
+              ? t(`jobs.${state}`)
+              : t(`upload.${state}`)
+            return (
+              <li key={file.idx}>
+                <time title={date(file.updated)} dateTime={new Date(file.updated * 1000).toISOString()}>
+                  {clock.format(file.updated * 1000)}
+                </time>
+                <bdi title={file.key}>{file.key}</bdi>
+                <span className={state === 'failed' ? 'red' : ''}>{label}</span>
+                {file.error && <span className="red">{errorText(file.error)}</span>}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </details>
+  )
+}
 
 export function Activity({ ask }: Props) {
   const { data, error, refetch } = useJobs()
@@ -24,7 +72,7 @@ export function Activity({ ask }: Props) {
   function discard(job: Job) {
     ask({
       title: t('jobs.discard'),
-      body: t('jobs.discardHelp'),
+      body: t(job.kind === 'process' ? 'jobs.discardProcess' : 'jobs.discardHelp'),
       action: t('jobs.dismiss'),
       danger: true,
       run: async () => {
@@ -38,6 +86,7 @@ export function Activity({ ask }: Props) {
       <section className="list-page">
         {data.map((job) => {
           const failed = job.state === 'failed'
+          const batch = job.uploadId ?? job.id
           return (
             <article className="job" key={job.id}>
               <div className="list-icon">
@@ -47,6 +96,7 @@ export function Activity({ ask }: Props) {
                 <div className="line">
                   <strong>{t(`jobs.${job.kind}`)}</strong>
                   <span className={`state ${job.state}`}>{t(`jobs.${job.state}`)}</span>
+                  {job.hasFiles && <small title={batch}>#{batch.slice(0, 7)}</small>}
                 </div>
                 <div className="small-line">
                   <time>{date(job.created)}</time>
@@ -63,26 +113,6 @@ export function Activity({ ask }: Props) {
                   {job.failed > 0 && <span className="red">{t('jobs.failedCount', job.failed)}</span>}
                 </div>
                 {active(job) && <progress max={job.total || 1} value={job.total ? job.done : undefined} />}
-                {job.message && (
-                  <div className="job-error">
-                    {job.message.split('\n').map((line) => {
-                      const [code, file] = line.split('\t')
-                      return (
-                        <div key={line}>
-                          {file && (
-                            <strong>
-                              {file}
-                              {' '}
-                              ·
-                              {' '}
-                            </strong>
-                          )}
-                          {errorText(code)}
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
               </div>
               {failed ? (
                 <div className="line">
@@ -98,6 +128,27 @@ export function Activity({ ask }: Props) {
                     size={20}
                   />
                 </span>
+              )}
+              {job.hasFiles && <PhotoDetails job={job} />}
+              {job.message && (
+                <div className="job-error" data-files={job.message.includes('\t')}>
+                  {job.message.split('\n').map((line) => {
+                    const [code, file] = line.split('\t')
+                    return (
+                      <div key={line}>
+                        {file && (
+                          <strong>
+                            {file}
+                            {' '}
+                            ·
+                            {' '}
+                          </strong>
+                        )}
+                        {errorText(code)}
+                      </div>
+                    )
+                  })}
+                </div>
               )}
             </article>
           )

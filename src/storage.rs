@@ -306,6 +306,12 @@ impl Source {
         Ok(files)
     }
 
+    pub fn local_path(&self, key: &str) -> Option<PathBuf> {
+        self.local
+            .as_ref()
+            .map(|root| root.join(&self.config.prefix).join(key))
+    }
+
     pub async fn download(&self, key: &str, path: &Path, max: usize) -> anyhow::Result<()> {
         self.guard(key).await?;
         let mut stream = self.op.reader(key).await?.into_bytes_stream(..).await?;
@@ -320,47 +326,84 @@ impl Source {
         Ok(())
     }
 
-    pub async fn matches_existing(
-        &self,
-        key: &str,
-        path: &Path,
-        digest: &str,
-    ) -> anyhow::Result<bool> {
-        self.guard(key).await?;
-        let existing = match self.op.stat(key).await {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e.into()),
-        };
-        // A retry can find a successfully written object from an interrupted job.
-        ensure!(
-            existing.content_length() == fs::metadata(path).await?.len(),
-            "File already exists"
-        );
-        let mut stream = self.op.reader(key).await?.into_bytes_stream(..).await?;
-        let mut hasher = Sha256::new();
-        while let Some(chunk) = stream.try_next().await? {
-            hasher.update(chunk);
-        }
-        ensure!(
-            hex::encode(hasher.finalize()) == digest,
-            "File already exists"
-        );
-        Ok(true)
+    // Internal keys are outside the user namespace (safe_key rejects every
+    // dot-prefixed path component). Local symlink checks still apply.
+    async fn internal(&self, key: String) -> anyhow::Result<String> {
+        self.check_local(&key).await?;
+        Ok(key)
     }
 
-    pub async fn put_new(&self, key: &str, path: &Path, digest: &str) -> anyhow::Result<()> {
-        if self.matches_existing(key, path, digest).await? {
+    pub async fn derivative_key(&self, revision: &str, file: &str) -> anyhow::Result<String> {
+        ensure!(valid_id(revision), "Invalid revision");
+        let dir = match file {
+            "thumb.jpg" => "thumbnails",
+            "og.jpg" => "previews",
+            _ => anyhow::bail!("Invalid derivative"),
+        };
+        self.internal(format!(".kura/{dir}/{revision}.jpg")).await
+    }
+
+    pub async fn put_derivative(
+        &self,
+        rev: &str,
+        file: &str,
+        bytes: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let key = self.derivative_key(rev, file).await?;
+        self.check_local(".kura-tmp").await?;
+        self.op
+            .write_with(&key, bytes)
+            .content_type("image/jpeg")
+            .if_not_exists(true)
+            .await?;
+        Ok(())
+    }
+
+    async fn incoming(&self, id: &str, idx: usize) -> anyhow::Result<String> {
+        ensure!(valid_id(id), "Invalid upload id");
+        self.internal(format!(".kura/uploads/{id}-{idx}")).await
+    }
+
+    pub async fn upload_writer(
+        &self,
+        id: &str,
+        idx: usize,
+        name: &str,
+    ) -> anyhow::Result<opendal::Writer> {
+        let key = self.incoming(id, idx).await?;
+        self.check_local(".kura-tmp").await?;
+        Ok(self
+            .op
+            .writer_with(&key)
+            .content_type(mime(name))
+            .if_not_exists(true)
+            .await?)
+    }
+
+    pub async fn remove_upload(&self, id: &str, idx: usize) -> anyhow::Result<()> {
+        let key = self.incoming(id, idx).await?;
+        self.op.delete(&key).await?;
+        Ok(())
+    }
+
+    // Pre-upgrade jobs can still have unfinished files in KURA_DATA/staging.
+    pub async fn resume_upload(
+        &self,
+        id: &str,
+        idx: usize,
+        name: &str,
+        path: &Path,
+    ) -> anyhow::Result<()> {
+        let key = self.incoming(id, idx).await?;
+        if self.op.exists(&key).await? {
             return Ok(());
         }
-        self.check_local(".kura-tmp").await?;
+        let writer = self.upload_writer(id, idx, name).await?;
+        Self::stream_file(path, writer).await
+    }
+
+    async fn stream_file(path: &Path, mut writer: opendal::Writer) -> anyhow::Result<()> {
         let mut input = fs::File::open(path).await?;
-        let mut writer = self
-            .op
-            .writer_with(key)
-            .if_not_exists(true)
-            .content_type(mime(key))
-            .await?;
         let result = async {
             loop {
                 let mut chunk = Vec::with_capacity(1024 * 1024);
@@ -370,7 +413,7 @@ impl Source {
                 writer.write(chunk).await?;
             }
             writer.close().await?;
-            Ok::<_, anyhow::Error>(())
+            Ok(())
         }
         .await;
         if result.is_err() {
@@ -378,6 +421,83 @@ impl Source {
         }
         result
     }
+
+    async fn digest(&self, key: &str) -> anyhow::Result<sha2::digest::Output<Sha256>> {
+        let mut stream = self.op.reader(key).await?.into_bytes_stream(..).await?;
+        let mut hasher = Sha256::new();
+        while let Some(chunk) = stream.try_next().await? {
+            hasher.update(chunk);
+        }
+        Ok(hasher.finalize())
+    }
+
+    // Check both members of a Live Photo before publishing either of them.
+    // Retries may find a destination written just before an interruption.
+    pub async fn check_upload(&self, id: &str, idx: usize, key: &str) -> anyhow::Result<bool> {
+        self.guard(key).await?;
+        let incoming = self.incoming(id, idx).await?;
+        if is_video(key) {
+            let head = self.op.read_with(&incoming).range(0..32).await?.to_bytes();
+            ensure!(
+                crate::processor::video_header(&head),
+                "Invalid companion video"
+            );
+        }
+        let existing = match self.op.stat(key).await {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            existing.content_length() == self.op.stat(&incoming).await?.content_length()
+                && self.digest(key).await? == self.digest(&incoming).await?,
+            "File already exists"
+        );
+        Ok(true)
+    }
+
+    pub async fn commit_upload(&self, id: &str, idx: usize, key: &str) -> anyhow::Result<()> {
+        self.guard(key).await?;
+        let incoming = self.incoming(id, idx).await?;
+        if let Some(root) = &self.local {
+            let root = root.join(&self.config.prefix);
+            let dest = root.join(key);
+            fs::create_dir_all(dest.parent().unwrap()).await?;
+            // Atomically publish without overwriting a concurrent writer.
+            let path = root.join(incoming);
+            if let Err(e) = fs::hard_link(&path, dest).await {
+                // Some mounted filesystems don't support hard links. Use the
+                // backend's staged no-clobber writer on those mounts.
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::Unsupported
+                        | std::io::ErrorKind::CrossesDevices
+                ) {
+                    return Err(e.into());
+                }
+                self.check_local(".kura-tmp").await?;
+                let writer = self
+                    .op
+                    .writer_with(key)
+                    .if_not_exists(true)
+                    .content_type(mime(key))
+                    .await?;
+                Self::stream_file(&path, writer).await?;
+            }
+        } else {
+            // Keep the transfer inside the bucket, including for large objects.
+            self.op
+                .copy_with(&incoming, key)
+                .if_not_exists(true)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn stamp(meta: &Metadata) -> String {

@@ -7,18 +7,16 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use jiff::Timestamp;
 use opendal::Metadata;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{FromRow, types::Json};
 use tokio::{fs, sync::Mutex};
 
 use crate::{
     App, id,
-    processor::{self, Input, Photo},
+    processor::{self, Input, Photo, Processed},
     storage::{self, Source, extension, is_image, is_video, stamp},
 };
 
-#[derive(Serialize, Deserialize, Clone)]
 pub struct Upload {
     pub key: String,
     pub index: usize,
@@ -84,9 +82,8 @@ pub struct Library<'a> {
 }
 
 pub struct Prepared {
-    photo: Photo,
-    cache: tempfile::TempDir,
-    original_stamp: Option<String>,
+    processed: Processed,
+    original_stamp: String,
 }
 
 impl<'a> Library<'a> {
@@ -114,11 +111,24 @@ impl<'a> Library<'a> {
             .into_iter()
             .map(|(id, key, status, stamp)| (key, (id, status, stamp)))
             .collect();
+        // An upload may have saved originals that still need their tags and
+        // processing. A failed Live Photo can have a committed image while
+        // its video still needs a retry. Never import that image on its own.
+        let pending: HashSet<String> = sqlx::query_scalar(
+            "SELECT f.key FROM job_files f JOIN jobs j ON j.id=f.job_id
+             WHERE j.source=? AND f.state!='done'
+                 AND (j.kind='process' OR f.state!='failed' OR f.video IS NOT NULL)",
+        )
+        .bind(&self.source.id)
+        .fetch_all(&self.app.db)
+        .await?
+        .into_iter()
+        .collect();
         let mut imports = vec![];
         let mut missing = vec![];
         let filter: HashSet<&String> = rebuild.unwrap_or_default().iter().collect();
         for (key, meta) in &inventory {
-            if !is_image(key) {
+            if !is_image(key) || pending.contains(key) {
                 continue;
             }
             let video = videos.get(stem(key)).copied();
@@ -198,19 +208,36 @@ impl<'a> Library<'a> {
 
     pub async fn save(&self, prepared: Prepared, tags: &[String]) -> Result<()> {
         let Prepared {
-            mut photo,
-            cache,
+            processed: Processed { photo, thumb, card },
             original_stamp,
         } = prepared;
-        let (fingerprint, modified) = self.metadata(&photo.s3_key, photo.live_key()).await?;
-        if let Some(before) = original_stamp {
-            ensure!(before == fingerprint, "Object changed during processing");
+        let rev = photo.revision().to_owned();
+        sqlx::query("INSERT INTO preview_revisions(source,revision) VALUES(?,?)")
+            .bind(&self.source.id)
+            .bind(&rev)
+            .execute(&self.app.db)
+            .await?;
+        // Never hold the library write lock across object uploads. Publish
+        // only after both objects are available and the original is unchanged.
+        let result = async {
+            self.source.put_derivative(&rev, "thumb.jpg", thumb).await?;
+            self.source.put_derivative(&rev, "og.jpg", card).await?;
+            self.index(photo, &original_stamp, tags).await
         }
+        .await;
+        if result.is_err() {
+            remove_derivatives(self.app, &self.source, &rev).await;
+        }
+        result
+    }
+
+    async fn index(&self, mut photo: Photo, before: &str, tags: &[String]) -> Result<()> {
+        let (fingerprint, modified) = self.metadata(&photo.s3_key, photo.live_key()).await?;
+        ensure!(before == fingerprint, "Object changed during processing");
         if photo.date_taken == photo.last_modified {
             photo.date_taken.clone_from(&modified);
         }
         photo.last_modified = modified;
-        let dest = self.app.cfg.data.join("cache").join(photo.revision());
         let mut writer = self.app.writer.lock().await;
         let previous = self.existing(&photo.s3_key).await?;
         if previous.as_ref().is_some_and(|p| p.status == "removed") {
@@ -236,8 +263,7 @@ impl<'a> Library<'a> {
             }
             edits["tags"] = json!(combined);
         }
-        fs::rename(cache.path(), &dest).await?;
-        let result = sqlx::query(
+        sqlx::query(
             "INSERT INTO photos(id,source,key,stamp,item,edits) VALUES(?,?,?,?,?,?)
              ON CONFLICT(source,key) DO UPDATE SET
                stamp=excluded.stamp,item=excluded.item,
@@ -250,11 +276,7 @@ impl<'a> Library<'a> {
         .bind(Json(&photo))
         .bind(Json(edits))
         .execute(&self.app.db)
-        .await;
-        if let Err(e) = result {
-            let _ = fs::remove_dir_all(dest).await;
-            return Err(e.into());
-        }
+        .await?;
         if let Some(old) = previous {
             writer.retired.push(old.item.revision().to_owned());
         }
@@ -270,14 +292,21 @@ impl<'a> Library<'a> {
             .fetch_optional(&self.app.db)
             .await?
             .unwrap_or_else(id);
-        let tmp = tempfile::tempdir_in(self.app.cfg.data.join("staging"))?;
-        let file = tmp.path().join(format!("image.{}", extension(key)));
-        self.source
-            .download(key, &file, self.app.cfg.max_bytes)
-            .await?;
-        let cache = tempfile::tempdir_in(self.app.cfg.data.join("cache"))?;
+        // A remote source needs a seekable input only while the decoders
+        // and ExifTool are running. Retrying always reopens the original.
+        let tmp;
+        let file = if let Some(path) = self.source.local_path(key) {
+            path
+        } else {
+            tmp = tempfile::tempdir_in(self.app.cfg.data.join("staging"))?;
+            let path = tmp.path().join(format!("image.{}", extension(key)));
+            self.source
+                .download(key, &path, self.app.cfg.max_bytes)
+                .await?;
+            path
+        };
         let site = self.app.snapshot.load().site.clone();
-        let photo = processor::process(
+        let processed = processor::process(
             &self.app.cfg,
             &site,
             &self.decoder,
@@ -287,83 +316,59 @@ impl<'a> Library<'a> {
                 id: &id,
                 modified: &modified,
                 live_key: live,
-                cache: cache.path(),
             },
         )
         .await?;
         Ok(Prepared {
-            photo,
-            cache,
-            original_stamp: Some(stamp),
+            processed,
+            original_stamp: stamp,
         })
     }
 
-    pub async fn prepare_upload(&self, dir: &Path, entry: &Upload) -> Result<Prepared> {
-        let key = &entry.key;
-        let existing = self.existing(key).await?;
+    pub async fn store_upload(
+        &self,
+        job: &str,
+        entry: &Upload,
+        legacy: Option<&Path>,
+    ) -> Result<()> {
+        ensure!(
+            !self
+                .existing(&entry.key)
+                .await?
+                .is_some_and(|p| p.status == "removed"),
+            "Photo was removed"
+        );
+        let mut missing = vec![];
+        for (key, idx) in std::iter::once((&entry.key, entry.index))
+            .chain(entry.video.as_ref().map(|(k, i)| (k, *i)))
+        {
+            if let Some(dir) = legacy {
+                self.source
+                    .resume_upload(job, idx, key, &dir.join(idx.to_string()))
+                    .await?;
+            }
+            if !self.source.check_upload(job, idx, key).await? {
+                missing.push((key, idx));
+            }
+        }
+        for (key, idx) in missing {
+            self.source.commit_upload(job, idx, key).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn prepare_uploaded(&self, entry: &Upload) -> Result<Prepared> {
+        let existing = self.existing(&entry.key).await?;
         ensure!(
             !existing.as_ref().is_some_and(|p| p.status == "removed"),
             "Photo was removed"
         );
-        let id = existing.as_ref().map(|p| p.id.clone()).unwrap_or_else(id);
         let live = entry
             .video
             .as_ref()
-            .map(|(k, _)| k.as_str())
+            .map(|(key, _)| key.as_str())
             .or_else(|| existing.as_ref()?.item.live_key());
-        let file = dir.join(entry.index.to_string());
-        let cache = tempfile::tempdir_in(self.app.cfg.data.join("cache"))?;
-        let site = self.app.snapshot.load().site.clone();
-        let photo = processor::process(
-            &self.app.cfg,
-            &site,
-            &self.decoder,
-            Input {
-                file: &file,
-                key,
-                id: &id,
-                modified: &Timestamp::now().to_string(),
-                live_key: live,
-                cache: cache.path(),
-            },
-        )
-        .await?;
-        Ok(Prepared {
-            photo,
-            cache,
-            original_stamp: None,
-        })
-    }
-
-    pub async fn upload(
-        &self,
-        dir: &Path,
-        entry: &Upload,
-        prepared: Prepared,
-        tags: &[String],
-    ) -> Result<()> {
-        let file = dir.join(entry.index.to_string());
-        let companion = if let Some((video, index)) = &entry.video {
-            let path = dir.join(index.to_string());
-            ensure!(
-                processor::valid_video(&path, 0).await,
-                "Invalid companion video"
-            );
-            // Check for a conflicting movie before making the new photo visible
-            // to the next storage scan.
-            let digest = storage::digest_file(&path).await?;
-            let present = self.source.matches_existing(video, &path, &digest).await?;
-            (!present).then_some((video, path, digest))
-        } else {
-            None
-        };
-        self.source
-            .put_new(&entry.key, &file, &prepared.photo.digest)
-            .await?;
-        if let Some((video, path, digest)) = companion {
-            self.source.put_new(video, &path, &digest).await?;
-        }
-        self.save(prepared, tags).await
+        self.prepare_import(&entry.key, live).await
     }
 
     pub async fn delete(&self, id: &str) -> Result<()> {
@@ -416,21 +421,47 @@ impl<'a> Library<'a> {
     }
 }
 
-fn is_revision(name: &str) -> bool {
-    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+async fn remove_derivatives(app: &App, source: &Source, rev: &str) {
+    let mut removed = true;
+    for file in ["thumb.jpg", "og.jpg"] {
+        let cleanup = async {
+            let key = source.derivative_key(rev, file).await?;
+            source.op.delete(&key).await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(e) = cleanup {
+            removed = false;
+            tracing::warn!(%e, "Derivative cleanup failed");
+        }
+    }
+    if removed
+        && let Err(error) =
+            sqlx::query("DELETE FROM preview_revisions WHERE source=? AND revision=?")
+                .bind(&source.id)
+                .bind(rev)
+                .execute(&app.db)
+                .await
+    {
+        tracing::warn!(%error, "Could not clear preview record");
+    }
 }
 
 // Each processing pass creates a unique immutable revision. Publish the new
 // snapshot before removing superseded files, and release the lock before I/O.
 pub async fn publish(app: &App) -> crate::error::Result<()> {
-    let retired = {
+    let (source, retired) = {
         let mut writer = app.writer.lock().await;
         writer.flush(app).await?;
-        std::mem::take(&mut writer.retired)
+        (
+            app.snapshot.load().source.clone(),
+            std::mem::take(&mut writer.retired),
+        )
     };
     let cache = app.cfg.data.join("cache");
     for rev in retired {
-        if is_revision(&rev)
+        remove_derivatives(app, &source, &rev).await;
+        if storage::valid_id(&rev)
             && let Err(e) = fs::remove_dir_all(cache.join(&rev)).await
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -447,10 +478,21 @@ pub async fn sweep(app: &App) -> Result<()> {
             .fetch_all(&app.db)
             .await?;
     let revisions: HashSet<_> = keep.into_iter().collect();
+    let source = app.snapshot.load().source.clone();
+    let owned: Vec<String> =
+        sqlx::query_scalar("SELECT revision FROM preview_revisions WHERE source=?")
+            .bind(&source.id)
+            .fetch_all(&app.db)
+            .await?;
+    for rev in owned {
+        if !revisions.contains(&rev) {
+            remove_derivatives(app, &source, &rev).await;
+        }
+    }
     let mut entries = fs::read_dir(app.cfg.data.join("cache")).await?;
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if (name.starts_with(".tmp") || is_revision(&name))
+        if (name.starts_with(".tmp") || storage::valid_id(&name))
             && !revisions.contains(name.as_str())
             && entry.file_type().await?.is_dir()
         {

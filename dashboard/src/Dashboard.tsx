@@ -206,7 +206,7 @@ function Studio({ session }: { session: Session }) {
   const { data: summary, error: summaryError } = useSummary()
   const { data: jobs } = useJobs()
   const queue = jobs?.filter(active) ?? []
-  const importing = queue.some(job => job.state === 'running' && (job.kind === 'sync' || job.kind === 'upload'))
+  const importing = queue.some(job => job.state === 'running' && (job.kind === 'sync' || job.kind === 'process'))
   const failed = jobs?.filter(j => j.state === 'failed').length || 0
   const online = useEvents()
   useUnloadWarning()

@@ -37,7 +37,7 @@ struct Inner {
     credentials: Mutex<()>,
     template: [String; 2],
     work: Notify,
-    upload: Mutex<jobs::ActiveUpload>,
+    uploads: Notify,
     updates: broadcast::Sender<&'static str>,
 }
 
@@ -106,7 +106,7 @@ pub async fn build(mut cfg: Config) -> anyhow::Result<Server> {
         writer: Mutex::default(),
         credentials: Mutex::new(()),
         work: Notify::new(),
-        upload: Mutex::default(),
+        uploads: Notify::new(),
         updates: broadcast::channel(64).0,
     }));
     jobs::recover(&app).await?;
