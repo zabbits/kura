@@ -264,13 +264,19 @@ fn location(exif: &Value) -> Value {
     json!({"latitude":lat,"longitude":lon})
 }
 
-pub async fn valid_video(path: &Path, offset: u64) -> bool {
+pub fn video_header(head: &[u8]) -> bool {
+    head.len() >= 32
+        && &head[4..8] == b"ftyp"
+        && !matches!(&head[8..12], b"heic" | b"avif" | b"mif1")
+}
+
+async fn valid_video(path: &Path, offset: u64) -> bool {
     async fn check(path: &Path, offset: u64) -> std::io::Result<bool> {
         let mut f = fs::File::open(path).await?;
         f.seek(std::io::SeekFrom::Start(offset)).await?;
         let mut head = [0; 32];
         f.read_exact(&mut head).await?;
-        Ok(&head[4..8] == b"ftyp" && !matches!(&head[8..12], b"heic" | b"avif" | b"mif1"))
+        Ok(video_header(&head))
     }
     check(path, offset).await.unwrap_or(false)
 }
@@ -339,7 +345,12 @@ pub struct Input<'a> {
     pub id: &'a str,
     pub modified: &'a str,
     pub live_key: Option<&'a str>,
-    pub cache: &'a Path,
+}
+
+pub struct Processed {
+    pub photo: Photo,
+    pub thumb: Vec<u8>,
+    pub card: Vec<u8>,
 }
 
 pub async fn process(
@@ -347,14 +358,13 @@ pub async fn process(
     site: &Site,
     decoder: &tokio::sync::Mutex<()>,
     input: Input<'_>,
-) -> Result<Photo> {
+) -> Result<Processed> {
     let Input {
         file,
         key,
         id,
         modified,
         live_key,
-        cache,
     } = input;
     let size = fs::metadata(file).await?.len();
     ensure!(
@@ -367,18 +377,20 @@ pub async fn process(
         .as_u64()
         .and_then(|n| u8::try_from(n).ok())
         .unwrap_or(1);
-    let (source, output) = (file.to_owned(), cache.to_owned());
+    let source = file.to_owned();
     let (edge, quality) = (site.thumb_size, site.quality);
     let format = ext.to_ascii_uppercase();
     // Overlap metadata and storage I/O, but decode only one image at a time.
     let permit = decoder.lock().await;
     let images::Rendered {
+        thumb,
+        card,
         width,
         height,
         thumb_hash,
         tone_analysis,
     } = tokio::task::spawn_blocking(move || {
-        images::render(&source, &ext, orientation, edge, quality, &output)
+        images::render(&source, &ext, orientation, edge, quality)
     })
     .await??;
     drop(permit);
@@ -430,7 +442,7 @@ pub async fn process(
     if obj.is_empty() {
         exif = Value::Null;
     }
-    Ok(Photo {
+    let photo = Photo {
         id: id.into(),
         title,
         date_taken,
@@ -455,7 +467,8 @@ pub async fn process(
         thumb_hash,
         hdr,
         video,
-    })
+    };
+    Ok(Processed { photo, thumb, card })
 }
 
 impl Photo {

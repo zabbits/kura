@@ -4,7 +4,7 @@ mod rows;
 
 use std::{
     fs::{self, File},
-    io::{BufReader, BufWriter, Write},
+    io::BufReader,
     path::Path,
     sync::Arc,
 };
@@ -23,6 +23,8 @@ const MAX_PIXELS: u64 = 300_000_000;
 const MAX_BYTES: u64 = MAX_PIXELS * 4;
 
 pub(super) struct Rendered {
+    pub thumb: Vec<u8>,
+    pub card: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub thumb_hash: String,
@@ -280,7 +282,6 @@ pub(super) fn render(
     orientation: u8,
     edge: u32,
     quality: u8,
-    cache: &Path,
 ) -> Result<Rendered> {
     let Decoded {
         width,
@@ -288,13 +289,14 @@ pub(super) fn render(
         pixels,
     } = thumbnail(file, ext, orientation, edge)?;
     let rgb = pixels.into_rgb8();
-    let mut out = BufWriter::new(File::create(cache.join("thumb.jpg"))?);
-    JpegEncoder::new_with_quality(&mut out, quality).encode_image(&rgb)?;
-    out.flush()?;
+    let mut thumb = Vec::new();
+    JpegEncoder::new_with_quality(&mut thumb, quality).encode_image(&rgb)?;
     let preview = DynamicImage::ImageRgb8(rgb);
-    sharing_card(&preview, &cache.join("og.jpg"))?;
+    let card = sharing_card(&preview)?;
     let (thumb_hash, tone_analysis) = analyze(&preview);
     Ok(Rendered {
+        thumb,
+        card,
         width,
         height,
         thumb_hash,
@@ -302,7 +304,7 @@ pub(super) fn render(
     })
 }
 
-fn sharing_card(decoded: &DynamicImage, og: &Path) -> Result<()> {
+fn sharing_card(decoded: &DynamicImage) -> Result<Vec<u8>> {
     use image::imageops;
     let photo = decoded.resize(1200, 628, FilterType::Lanczos3).into_rgb8();
     let soft = decoded
@@ -318,8 +320,9 @@ fn sharing_card(decoded: &DynamicImage, og: &Path) -> Result<()> {
         (1200 - photo.width() as i64) / 2,
         (628 - photo.height() as i64) / 2,
     );
-    card.save(og)?;
-    Ok(())
+    let mut bytes = Vec::new();
+    JpegEncoder::new(&mut bytes).encode_image(&card)?;
+    Ok(bytes)
 }
 
 fn analyze(image: &DynamicImage) -> (String, Value) {

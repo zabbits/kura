@@ -2,12 +2,12 @@ import { queryOptions, useQueries } from '@tanstack/react-query'
 import type { FormEvent } from 'react'
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 
-import { api, notify, report, requireAuth, sendTask, update, useJobs } from './api'
+import { api, notify, report, requireAuth, update, useJobs } from './api'
 import { bytes, errorText, t } from './i18n'
 import type { IconName } from './icons'
 import type { UploadPhoto } from './multipart'
 import { baseName, photoProgress, uploadBody, video } from './multipart'
-import type { Job } from './types'
+import type { Job, JobFile } from './types'
 import { Button, Field, Modal, SymbolIcon, Tool } from './ui'
 
 const formats = '.jpg,.jpeg,.png,.webp,.avif,.heic,.heif,.hif,.tiff,.tif,.gif,.bmp,.mov,.mp4'
@@ -272,14 +272,35 @@ type Transfer = {
   size: number
 } & ({ request: RequestState, job?: never } | { job: string, request?: never })
 
-type ServerPhoto = { state: 'queued' | 'processing' | 'saving' | 'failed', error?: string | null }
+type ServerPhoto = {
+  state: JobFile['state']
+  phase?: 'upload' | 'process'
+  jobId?: string
+  error?: string | null
+}
 type UploadStatus = {
   state: Job['state']
-  // The server removes each successfully saved photo from the pending set.
+  // Completed photos are omitted. File indices survive Live Photo pairing and retries.
   pending: Record<number, ServerPhoto>
 }
 const completed: UploadStatus = { state: 'done', pending: {} }
 type ListedState = Job['state'] | 'missing' | undefined
+
+function batchState(jobs: Job[] | undefined, upload: string | undefined, error: Error | null): ListedState {
+  if (!upload || !jobs || error) return undefined
+  const batch = jobs.filter(job => job.id === upload || job.uploadId === upload)
+  for (const state of ['running', 'queued', 'failed'] as const) {
+    if (batch.some(job => job.state === state)) return state
+  }
+  // Never infer completion or dismissal from a truncated activity list.
+  if (jobs.length >= 100) return undefined
+  // A completed upload hands off all its files atomically. Discarding a
+  // failed task on either side must not turn the whole batch into a success.
+  const parent = batch.find(job => job.kind === 'upload')
+  if (!parent) return 'missing'
+  const processed = batch.reduce((sum, job) => sum + (job.kind === 'process' ? job.total : 0), 0)
+  return parent.hasFiles && processed !== parent.total ? 'missing' : 'done'
+}
 
 function statusQuery({ id, job }: Transfer, listed: ListedState) {
   return queryOptions({
@@ -302,7 +323,8 @@ function statusQuery({ id, job }: Transfer, listed: ListedState) {
 }
 
 type PhotoProgress = {
-  state: 'waiting' | 'uploading' | 'uploaded' | 'done' | ServerPhoto['state']
+  state: 'waiting' | 'uploading' | 'sent' | ServerPhoto['state']
+  phase?: ServerPhoto['phase']
   percent?: number
   error?: string | null
 }
@@ -312,24 +334,35 @@ function progressFor(photo: UploadPhoto, request?: RequestState, status?: Upload
   }
   if (request) {
     const { started, percent } = photoProgress(photo, request.sent)
-    return { state: !started ? 'waiting' : percent < 100 ? 'uploading' : 'uploaded', percent }
+    return { state: !started ? 'waiting' : percent < 100 ? 'uploading' : 'sent', percent }
   }
-  return status ? status.pending[photo.index] ?? { state: 'done' } : { state: 'uploaded', percent: 100 }
+  return status ? status.pending[photo.index] ?? { state: 'done' } : { state: 'sent', percent: 100 }
 }
 
-const priority = { processing: 0, saving: 0, uploading: 0, failed: 1, waiting: 2, queued: 2, uploaded: 3, done: 4 }
+const priority = {
+  processing: 0, saving: 0, uploading: 0, storing: 0,
+  failed: 1, waiting: 2, queued: 2, sent: 3, stored: 3, done: 4,
+}
 const stageIcons: Partial<Record<PhotoProgress['state'], IconName>> = {
   queued: 'sandglass',
+  storing: 'storage',
+  stored: 'check',
   processing: 'loading',
   saving: 'save',
   done: 'check-circle',
   failed: 'alert',
 }
 
+function progressLabel(state: PhotoProgress['state'], phase?: ServerPhoto['phase']) {
+  if (state === 'failed') return t(phase === 'process' ? 'upload.processFailed' : 'upload.uploadFailed')
+  if (state === 'queued' && phase === 'process') return t('upload.processQueued')
+  return state === 'done' || state === 'queued' ? t(`jobs.${state}`) : t(`upload.${state}`)
+}
+
 // Most rows are unchanged between XHR progress events, even in a 200-file batch.
-const PhotoRow = memo(function PhotoRow({ photo, state, percent, error }: PhotoProgress & { photo: UploadPhoto }) {
+const PhotoRow = memo(function PhotoRow({ photo, state, phase, percent, error }: PhotoProgress & { photo: UploadPhoto }) {
   const icon = stageIcons[state]
-  const label = state === 'done' || state === 'failed' || state === 'queued' ? t(`jobs.${state}`) : t(`upload.${state}`)
+  const label = progressLabel(state, phase)
   return (
     <div className="transfer-photo" data-state={state} role="group" aria-label={photo.name} aria-description={label}>
       <div className="line">
@@ -352,11 +385,12 @@ type TaskProps = {
   remove: (id: number) => void
 }
 
-function TransferActions({ task, listed, status, autoHide, retry, remove }: Omit<TaskProps, 'tasks'> & {
+function TransferActions({ task, listed, status, autoHide, retry, remove, refresh }: Omit<TaskProps, 'tasks'> & {
   task: Transfer
   listed: ListedState
   status?: UploadStatus
   autoHide: boolean
+  refresh: () => void
 }) {
   const [busy, setBusy] = useState(false)
   const seen = useRef(false)
@@ -380,12 +414,18 @@ function TransferActions({ task, listed, status, autoHide, retry, remove }: Omit
   async function retryJob() {
     setBusy(true)
     try {
-      await sendTask(`jobs/${job}/retry`)
+      const failed = Object.values(status?.pending ?? {}).filter(file => file.state === 'failed')
+      const ids = new Set(failed.map(file => file.jobId ?? job))
+      if (!ids.size) ids.add(job)
+      await Promise.all([...ids].map(id => api(`jobs/${id}/retry`, 'POST')))
+      // A fast retry can fail again before the next jobs refresh.
+      refresh()
     }
     catch (e) {
       report(e)
     }
     finally {
+      update('jobs')
       setBusy(false)
     }
   }
@@ -411,9 +451,7 @@ function TransferActions({ task, listed, status, autoHide, retry, remove }: Omit
 function UploadTasks({ tasks, retry, remove }: TaskProps) {
   const [expanded, setExpanded] = useState(true)
   const { data: jobs, error } = useJobs()
-  // A truncated or unavailable list cannot tell us whether a job still exists.
-  const absent = jobs && !error && jobs.length < 100 ? 'missing' : undefined
-  const states = tasks.map(task => jobs?.find(job => job.id === task.job)?.state ?? absent)
+  const states = tasks.map(task => batchState(jobs, task.job, error))
   const results = useQueries({
     queries: tasks.map((task, i) => statusQuery(task, states[i])),
   })
@@ -425,7 +463,7 @@ function UploadTasks({ tasks, retry, remove }: TaskProps) {
     return task.job && !results[i].error && state !== 'done' && state !== 'failed'
   })
   let total = 0
-  let uploaded = 0
+  let sent = 0
   let failed = 0
   const batches = tasks.map((task, i) => {
     const result = results[i]
@@ -434,7 +472,7 @@ function UploadTasks({ tasks, retry, remove }: TaskProps) {
       const progress = progressFor(photo, task.request, status)
       total++
       // A photo can finish transferring long before the batch is accepted.
-      if (!task.request || progress.percent === 100) uploaded++
+      if (!task.request || progress.percent === 100) sent++
       if (progress.state === 'failed') failed++
       return { photo, progress }
     })
@@ -454,6 +492,7 @@ function UploadTasks({ tasks, retry, remove }: TaskProps) {
             autoHide={!sending && !processing}
             retry={retry}
             remove={remove}
+            refresh={result.refetch}
           />
         </div>
         {task.request?.error && <p className="error-text" role="alert">{task.request.error}</p>}
@@ -478,7 +517,7 @@ function UploadTasks({ tasks, retry, remove }: TaskProps) {
       >
         <SymbolIcon name={processing && !sending ? 'loading' : 'upload'} />
         <strong>{t('upload.tasks')}</strong>
-        <span className="spacer" title={t('upload.uploaded')}>{uploaded} / {total}</span>
+        <span className="spacer" title={t('upload.sent')}>{sent} / {total}</span>
         {failed > 0 && <span className="red">{t('jobs.failedCount', failed)}</span>}
         <SymbolIcon name={expanded ? 'down' : 'up'} />
       </button>

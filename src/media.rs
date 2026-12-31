@@ -17,24 +17,42 @@ use crate::{
     storage::{Source, extension, mime},
 };
 
-async fn derivative(app: &App, photo: &Photo, file: &str, headers: &HeaderMap) -> Result<Response> {
-    let etag = format!("\"{}-{file}\"", photo.revision());
-    let file = tokio::fs::File::open(app.cfg.data.join("cache").join(photo.revision()).join(file))
+async fn derivative(
+    app: &App,
+    source: &Source,
+    photo: &Photo,
+    file: &str,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let revision = photo.revision();
+    let key = source
+        .derivative_key(revision, file)
         .await
         .map_err(|_| Error::MISSING)?;
+    let etag = format!("\"{revision}-{file}\"");
     if headers
         .get(header::IF_NONE_MATCH)
         .is_some_and(|tag| tag == etag.as_str())
     {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
     }
-    let size = file.metadata().await?.len();
+    let body = match source.op.read(&key).await {
+        Ok(bytes) => Body::from(bytes.to_bytes()),
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
+            // Existing libraries keep serving their old revisions until a rebuild.
+            let path = app.cfg.data.join("cache").join(revision).join(file);
+            let legacy = tokio::fs::File::open(path)
+                .await
+                .map_err(|_| Error::MISSING)?;
+            Body::from_stream(ReaderStream::new(legacy))
+        }
+        Err(e) => return Err(e.into()),
+    };
     Response::builder()
         .header(header::CONTENT_TYPE, "image/jpeg")
-        .header(header::CONTENT_LENGTH, size)
         .header(header::ETAG, etag)
         .header(header::CACHE_CONTROL, "public, no-cache")
-        .body(Body::from_stream(ReaderStream::new(file)))
+        .body(body)
         .map_err(Error::internal)
 }
 
@@ -43,14 +61,14 @@ pub async fn private_thumb(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let source = app.snapshot.load().source.id.clone();
+    let source = app.snapshot.load().source.clone();
     let Json(item): Json<Photo> =
         sqlx::query_scalar("SELECT item FROM photos WHERE id=? AND source=?")
             .bind(id)
-            .bind(source)
+            .bind(&source.id)
             .fetch_one(&app.db)
             .await?;
-    derivative(&app, &item, "thumb.jpg", &headers).await
+    derivative(&app, &source, &item, "thumb.jpg", &headers).await
 }
 
 async fn og(
@@ -59,7 +77,7 @@ async fn og(
     headers: HeaderMap,
 ) -> Result<Response> {
     let snap = app.snapshot.load_full();
-    derivative(&app, snap.photo(&id)?, "og.jpg", &headers).await
+    derivative(&app, &snap.source, snap.photo(&id)?, "og.jpg", &headers).await
 }
 
 async fn original(
@@ -126,7 +144,7 @@ async fn media(
     let snap = app.snapshot.load_full();
     let photo = snap.photo(&id)?;
     if file == "thumb.jpg" {
-        return derivative(&app, photo, "thumb.jpg", &headers).await;
+        return derivative(&app, &snap.source, photo, "thumb.jpg", &headers).await;
     }
     let key = if file == format!("original.{}", extension(&photo.s3_key)) {
         &photo.s3_key

@@ -102,7 +102,7 @@ it('allows more uploads while earlier batches transfer and keeps the next select
   await toggle.click()
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
   second.resolve()
-  await page.locator('.job .state.done').waitFor()
+  await page.locator('.job').filter({ hasText: 'Process photos' }).locator('.state.done').waitFor()
   await panel.locator('.transfer-photo[data-state="done"]').waitFor({ state: 'attached' })
   // A finished batch must stay counted past the auto-hide delay while the other is sending.
   await page.clock.fastForward(3000)
@@ -123,7 +123,7 @@ it('allows more uploads while earlier batches transfer and keeps the next select
   assert.ok(await dialog.getByText('next.png').isVisible())
   assert.equal(await dialog.locator('input[name=folder]').inputValue(), 'third')
   await page.keyboard.press('Escape')
-  await page.locator('.job .state.done').nth(1).waitFor()
+  await page.locator('.job .state.done').nth(3).waitFor()
   const { items } = await (await page.request.get(`${admin}/photos`)).json()
   assert.deepEqual(Object.fromEntries(items.map(p => [p.s3Key, p.tags])), {
     'first/stripes.png': ['first', 'Travel'],
@@ -180,7 +180,7 @@ it('measures each photo in a single multipart request and counts the paired vide
   await sky.locator('progress[value="50"]').waitFor()
   assert.ok(await panel.getByText('1 / 2').isVisible())
   assert.equal(await live.getByRole('progressbar').getAttribute('value'), '100')
-  assert.ok(await live.getByText('Uploaded', { exact: true }).isVisible())
+  assert.ok(await live.getByText('Sent', { exact: true }).isVisible())
   assert.ok(await sky.getByText('Uploading 50%', { exact: true }).isVisible())
   await page.evaluate(n => window.progress(n), body.indexOf(webp) + webp.length)
   await panel.getByText('2 / 2').waitFor()
@@ -189,8 +189,11 @@ it('measures each photo in a single multipart request and counts the paired vide
   assert.ok(await panel.getByText('2 / 2').isVisible())
   assert.deepEqual(await readFile(join(dir, 'photos/旅行/海.MOV')), movie)
   const jobs = await (await page.request.get(`${admin}/jobs`)).json()
-  assert.equal(jobs.length, 1)
-  assert.equal(jobs[0].total, 2)
+  assert.equal(jobs.length, 2)
+  const uploadJob = jobs.find(job => job.kind === 'upload')
+  const processJob = jobs.find(job => job.kind === 'process')
+  assert.equal(processJob.uploadId, uploadJob.id)
+  assert.ok(jobs.every(job => job.state === 'done' && job.total === 2))
 })
 
 it('matches queued, processing, saving and completed photos by their original positions', async (t) => {
@@ -223,7 +226,7 @@ it('matches queued, processing, saving and completed photos by their original po
   assert.equal(await panel.getByRole('progressbar').count(), 0)
 })
 
-it('shows the failed photo and retries processing without re-uploading the batch', async (t) => {
+it('retries an original storage conflict without re-uploading the batch', async (t) => {
   const { page, admin, dir } = await dashboard(t)
   const conflict = join(dir, 'photos/stripes.webp')
   await writeFile(conflict, 'existing file')
@@ -236,8 +239,8 @@ it('shows the failed photo and retries processing without re-uploading the batch
   const first = panel.getByRole('group', { name: 'stripes.png' })
   const second = panel.getByRole('group', { name: 'stripes.webp' })
   await second.getByText('A different file already exists at this path.').waitFor()
-  assert.ok(await first.getByText('Completed', { exact: true }).isVisible())
-  assert.ok(await second.getByText('Failed', { exact: true }).isVisible())
+  await first.getByText('Completed', { exact: true }).waitFor()
+  assert.ok(await second.getByText('Upload failed', { exact: true }).isVisible())
   assert.ok(await panel.getByText('2 / 2').isVisible())
   assert.ok(await panel.getByText('1 failed').isVisible())
   await rm(conflict)
@@ -247,6 +250,79 @@ it('shows the failed photo and retries processing without re-uploading the batch
   assert.equal(await panel.getByText('1 failed').count(), 0)
   await page.locator('.picture').nth(1).waitFor()
   assert.equal(posts, 1)
+})
+
+it('retries both failed stages in the transfer panel without sending the batch again', async (t) => {
+  const { page, admin, dir } = await dashboard(t)
+  const png = await readFile(fixture)
+  const conflict = join(dir, 'photos/conflict.png')
+  await writeFile(conflict, 'different')
+  const posts = []
+  page.on('request', request => {
+    if (request.method() === 'POST') posts.push(request.url())
+  })
+  await upload(page, {
+    files: [
+      { name: 'conflict.png', mimeType: 'image/png', buffer: png },
+      { name: 'retry.png', mimeType: 'image/png', buffer: Buffer.from('broken') },
+    ],
+  })
+  const panel = page.getByRole('region', { name: 'Uploads' })
+  await panel.getByText('Upload failed', { exact: true }).waitFor()
+  await panel.getByText('Processing failed', { exact: true }).waitFor()
+  const failed = await (await page.request.get(`${admin}/jobs`)).json()
+  assert.equal(failed.length, 2)
+  await rm(conflict)
+  await writeFile(join(dir, 'photos/retry.png'), png)
+  await panel.getByRole('button', { name: 'Retry' }).click()
+  await panel.locator('.transfer-photo[data-state="done"]').nth(1).waitFor()
+  await page.locator('.picture').nth(1).waitFor()
+  assert.deepEqual(posts.sort(), [`${admin}/uploads`, ...failed.map(job => `${admin}/jobs/${job.id}/retry`)].sort())
+  const jobs = await (await page.request.get(`${admin}/jobs`)).json()
+  assert.equal(jobs.filter(job => job.kind === 'process').length, 2)
+  assert.ok(jobs.every(job => job.state === 'done' && job.done === job.total))
+  assert.equal(jobs.find(job => job.kind === 'upload').total, 2)
+})
+
+it('keeps stored originals after a processing failure and exposes per-photo history after reload', async (t) => {
+  const { page, admin, dir } = await dashboard(t)
+  const file = join(dir, 'photos/retry.png')
+  const original = Buffer.from('broken')
+  const posts = []
+  page.on('request', request => {
+    if (request.method() === 'POST') posts.push(request.url())
+  })
+  await upload(page, {
+    files: [
+      { name: 'stripes.png', mimeType: 'image/png', buffer: await readFile(fixture) },
+      { name: 'retry.png', mimeType: 'image/png', buffer: original },
+    ],
+  })
+  const panel = page.getByRole('region', { name: 'Uploads' })
+  await panel.getByText('Processing failed', { exact: true }).waitFor()
+  assert.deepEqual(await readFile(file), original)
+  await page.getByRole('button', { name: 'Activity' }).click()
+  const stored = page.locator('.job').filter({ hasText: 'Upload originals' })
+  const processing = page.locator('.job').filter({ hasText: 'Process photos' })
+  await stored.locator('.state.done').waitFor()
+  await processing.locator('.state.failed').waitFor()
+  await page.reload()
+  for (const job of [stored, processing]) {
+    await job.getByText('Photo details').click()
+    await job.locator('.job-files li').nth(1).waitFor()
+    await job.locator('.job-files li').filter({ hasText: 'stripes.png' }).getByText('Completed').waitFor()
+  }
+  await stored.locator('.job-files li').filter({ hasText: 'retry.png' }).getByText('Completed').waitFor()
+  await processing.locator('.job-files li').filter({ hasText: 'retry.png' }).getByText('Image could not be decoded.').waitFor()
+  await page.setViewportSize({ width: 320, height: 690 })
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+  const jobs = await (await page.request.get(`${admin}/jobs`)).json()
+  const processId = jobs.find(job => job.kind === 'process').id
+  await writeFile(file, await readFile(fixture))
+  await processing.getByRole('button', { name: 'Retry' }).click()
+  await processing.locator('.state.done').waitFor()
+  await processing.locator('.job-files li').filter({ hasText: 'retry.png' }).getByText('Completed').waitFor()
+  assert.deepEqual(posts, [`${admin}/uploads`, `${admin}/jobs/${processId}/retry`])
 })
 
 it('stops tracking an upload discarded in Activity', async (t) => {

@@ -191,7 +191,7 @@
   white-space: nowrap;
 }
 .transfer-photo[data-state='waiting'] .transfer-stage,
-.transfer-photo[data-state='uploaded'] .transfer-stage,
+.transfer-photo[data-state='sent'] .transfer-stage,
 .transfer-photo[data-state='queued'] .transfer-stage {
   color: var(--muted);
 }
@@ -505,6 +505,22 @@
   gap: 16px;
   font-size: 13px;
 }
+.job {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  row-gap: 6px;
+}
+.job-details small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.job-files,
+.job-error {
+  grid-column: 2 / -1;
+}
+.job-files[open] + .job-error[data-files='true'] {
+  display: none;
+}
 .list-icon {
   width: 44px;
   height: 44px;
@@ -546,12 +562,41 @@
   color: var(--muted);
   gap: 10px;
 }
+.job-files {
+  color: var(--muted);
+  font-size: 12px;
+}
+.job-files summary {
+  cursor: pointer;
+  color: var(--accent);
+  width: fit-content;
+  padding: 3px 0;
+}
+.job-files ul {
+  margin: 6px 0 0;
+  max-height: min(320px, 45dvh);
+  overflow: auto;
+}
+.job-files li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 3px 10px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+.job-files bdi {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.job-files span:nth-child(4) {
+  grid-column: 2 / -1;
+}
 .job-error {
   color: var(--subtle);
   font-size: 12px;
   overflow-wrap: anywhere;
   line-height: 1.8;
-  margin-top: 7px;
 }
 .job-error strong {
   font-weight: 500;
@@ -617,7 +662,13 @@
     gap: 10px;
   }
   .job {
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: flex-start;
+    row-gap: 6px;
+  }
+  .job-files,
+  .job-error {
+    grid-column: 1 / -1;
   }
   .job .line {
     gap: 5px;
