@@ -573,8 +573,16 @@ it('retries both failed stages in the transfer panel without sending the batch a
   await panel.getByText('Upload failed', { exact: true }).waitFor()
   await panel.getByText('Processing failed', { exact: true }).waitFor()
   await panel.getByRole('button', { name: 'Retry failed tasks' }).waitFor()
-  const failed = (await (await page.request.get(`${admin}/jobs`)).json()).filter(job => job.state === 'failed')
-  assert.equal(failed.length, 2)
+  const groups = (await (await page.request.get(`${admin}/jobs`)).json()).filter(job => job.state === 'failed')
+  assert.deepEqual(groups.map(group => group.kind).sort(), ['process', 'upload'])
+  // The batch representative can be a successful job. Only retry failed files.
+  const retries = []
+  for (const group of groups) {
+    const files = await (await page.request.get(`${admin}/jobs/${group.id}/files`)).json()
+    const failed = files.filter(file => file.state === 'failed')
+    assert.deepEqual(failed.map(file => file.name), [group.kind === 'upload' ? 'stripes.png' : 'stripes.webp'])
+    retries.push(`${admin}/jobs/${failed[0].jobId}/retry`)
+  }
   await rm(previews)
   await rename(backup, previews)
   const edit = await page.request.patch(`${admin}/photos/${existing.id}`, {
@@ -585,7 +593,7 @@ it('retries both failed stages in the transfer panel without sending the batch a
   await panel.locator('.transfer-photo[data-state="done"]').waitFor()
   await panel.locator('.transfer-photo[data-state="duplicate"]').waitFor()
   await page.locator('.picture').nth(1).waitFor()
-  assert.deepEqual(posts.sort(), [`${admin}/uploads`, `${admin}/uploads`, ...failed.map(job => `${admin}/jobs/${job.id}/retry`)].sort())
+  assert.deepEqual(posts.sort(), [`${admin}/uploads`, `${admin}/uploads`, ...retries].sort())
   const jobs = await (await page.request.get(`${admin}/jobs`)).json()
   assert.equal(jobs.filter(job => job.kind === 'process').length, 2)
   assert.ok(jobs.every(job => job.state === 'done' && job.done === job.total))
