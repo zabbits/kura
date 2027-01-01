@@ -1,71 +1,46 @@
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
-    sync::Arc,
-};
+use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use opendal::Metadata;
-use serde_json::json;
 use sqlx::{FromRow, types::Json};
-use tokio::{fs, sync::Mutex};
+use tokio::sync::Mutex;
 
 use crate::{
-    App, id,
+    App,
     processor::{self, Input, Photo, Processed},
-    storage::{self, Source, extension, is_image, is_video, stamp},
+    storage::{Source, extension, stamp},
+    tags,
 };
 
-pub struct Upload {
+#[derive(FromRow)]
+pub struct Original {
+    pub photo_id: String,
+    pub original_name: String,
     pub key: String,
-    pub index: usize,
-    pub video: Option<(String, usize)>,
+    pub video: Option<String>,
+    pub checksum: String,
+    pub video_checksum: String,
+    #[sqlx(default)]
+    stamp: Option<String>,
 }
 
-pub fn pair_uploads(files: Vec<String>) -> Result<Vec<Upload>> {
-    let mut videos = HashMap::new();
-    let mut photos = vec![];
-    for (index, key) in files.into_iter().enumerate() {
-        if is_video(&key) {
-            ensure!(
-                videos
-                    .insert(stem(&key).to_string(), (key, index))
-                    .is_none(),
-                "Duplicate video"
-            );
-        } else {
-            photos.push(Upload {
-                key,
-                index,
-                video: None,
-            });
-        }
-    }
-    for photo in &mut photos {
-        photo.video = videos.remove(stem(&photo.key));
-    }
-    ensure!(!photos.is_empty() && videos.is_empty(), "Missing photo");
-    Ok(photos)
-}
-
-fn stem(key: &str) -> &str {
-    key.rsplit_once('.').map_or(key, |(s, _)| s)
+#[derive(FromRow)]
+pub struct Upload {
+    #[sqlx(flatten)]
+    pub original: Original,
+    pub idx: i64,
+    pub video_idx: Option<i64>,
 }
 
 #[derive(FromRow)]
 struct Existing {
     id: String,
     key: String,
+    video: Option<String>,
     stamp: String,
     status: String,
-    #[sqlx(json)]
-    item: Photo,
-}
-
-pub struct Plan {
-    pub imports: Vec<(String, Option<String>)>,
-    pub missing: Vec<String>,
+    revision: String,
 }
 
 fn fingerprint(image: &Metadata, video: Option<(&str, &Metadata)>) -> String {
@@ -95,69 +70,17 @@ impl<'a> Library<'a> {
         }
     }
 
-    pub async fn plan(&self, rebuild: Option<&[String]>) -> Result<Plan> {
-        let inventory = self.source.inventory().await.context("Listing storage")?;
-        let videos: BTreeMap<_, _> = inventory
-            .iter()
-            .filter(|(k, _)| is_video(k))
-            .map(|(k, v)| (stem(k), (k.as_str(), v)))
-            .collect();
-        let rows: Vec<(String, String, String, String)> =
-            sqlx::query_as("SELECT id,key,status,stamp FROM photos WHERE source=?")
-                .bind(&self.source.id)
-                .fetch_all(&self.app.db)
-                .await?;
-        let existing: HashMap<_, _> = rows
-            .into_iter()
-            .map(|(id, key, status, stamp)| (key, (id, status, stamp)))
-            .collect();
-        // An upload may have saved originals that still need their tags and
-        // processing. A failed Live Photo can have a committed image while
-        // its video still needs a retry. Never import that image on its own.
-        let pending: HashSet<String> = sqlx::query_scalar(
-            "SELECT f.key FROM job_files f JOIN jobs j ON j.id=f.job_id
-             WHERE j.source=? AND f.state!='done'
-                 AND (j.kind='process' OR f.state!='failed' OR f.video IS NOT NULL)",
+    pub async fn originals(&self, ids: &[String]) -> Result<Vec<Original>> {
+        Ok(sqlx::query_as(
+            "SELECT id AS photo_id,original_name,key,video,checksum,video_checksum,stamp FROM photos
+             WHERE source=? AND status!='removed'
+             AND (? OR id IN (SELECT value FROM json_each(?))) ORDER BY rowid",
         )
         .bind(&self.source.id)
+        .bind(ids.is_empty())
+        .bind(Json(ids))
         .fetch_all(&self.app.db)
-        .await?
-        .into_iter()
-        .collect();
-        let mut imports = vec![];
-        let mut missing = vec![];
-        let filter: HashSet<&String> = rebuild.unwrap_or_default().iter().collect();
-        for (key, meta) in &inventory {
-            if !is_image(key) || pending.contains(key) {
-                continue;
-            }
-            let video = videos.get(stem(key)).copied();
-            if let Some((id, status, old)) = existing.get(key) {
-                if status == "removed" {
-                    continue;
-                }
-                if rebuild.is_some() {
-                    if !filter.is_empty() && !filter.contains(id) {
-                        continue;
-                    }
-                } else if status == "visible" && *old == fingerprint(meta, video) {
-                    continue;
-                }
-            } else if rebuild.is_some() {
-                continue;
-            }
-            imports.push((key.clone(), video.map(|(k, _)| k.to_owned())));
-        }
-        // Only reconcile missing files after a *complete* listing. Rebuilding a
-        // selection must never modify photos outside that selection.
-        if rebuild.is_none() {
-            for (key, (id, status, _)) in existing {
-                if status == "visible" && !inventory.contains_key(&key) {
-                    missing.push(id);
-                }
-            }
-        }
-        Ok(Plan { imports, missing })
+        .await?)
     }
 
     pub async fn mark_missing(&self, ids: &[String]) -> Result<()> {
@@ -178,13 +101,13 @@ impl<'a> Library<'a> {
     }
 
     async fn existing(&self, key: &str) -> Result<Option<Existing>> {
-        Ok(
-            sqlx::query_as("SELECT id,key,status,stamp,item FROM photos WHERE source=? AND key=?")
-                .bind(&self.source.id)
-                .bind(key)
-                .fetch_optional(&self.app.db)
-                .await?,
+        Ok(sqlx::query_as(
+            "SELECT id,key,video,status,stamp,revision FROM photos WHERE source=? AND key=?",
         )
+        .bind(&self.source.id)
+        .bind(key)
+        .fetch_optional(&self.app.db)
+        .await?)
     }
 
     pub async fn metadata(&self, key: &str, live: Option<&str>) -> Result<(String, String)> {
@@ -206,12 +129,22 @@ impl<'a> Library<'a> {
         ))
     }
 
-    pub async fn save(&self, prepared: Prepared, tags: &[String]) -> Result<()> {
+    pub async fn save(
+        &self,
+        original: &Original,
+        prepared: Prepared,
+        job: Option<&str>,
+    ) -> Result<()> {
         let Prepared {
-            processed: Processed { photo, thumb, card },
+            processed:
+                Processed {
+                    photo,
+                    revision: rev,
+                    thumb,
+                    card,
+                },
             original_stamp,
         } = prepared;
-        let rev = photo.revision().to_owned();
         sqlx::query("INSERT INTO preview_revisions(source,revision) VALUES(?,?)")
             .bind(&self.source.id)
             .bind(&rev)
@@ -222,7 +155,8 @@ impl<'a> Library<'a> {
         let result = async {
             self.source.put_derivative(&rev, "thumb.jpg", thumb).await?;
             self.source.put_derivative(&rev, "og.jpg", card).await?;
-            self.index(photo, &original_stamp, tags).await
+            self.index(original, photo, &rev, &original_stamp, job)
+                .await
         }
         .await;
         if result.is_err() {
@@ -231,67 +165,105 @@ impl<'a> Library<'a> {
         result
     }
 
-    async fn index(&self, mut photo: Photo, before: &str, tags: &[String]) -> Result<()> {
-        let (fingerprint, modified) = self.metadata(&photo.s3_key, photo.live_key()).await?;
+    async fn index(
+        &self,
+        original: &Original,
+        mut photo: Photo,
+        revision: &str,
+        before: &str,
+        job: Option<&str>,
+    ) -> Result<()> {
+        let (fingerprint, modified) = self
+            .metadata(&original.key, original.video.as_deref())
+            .await?;
         ensure!(before == fingerprint, "Object changed during processing");
         if photo.date_taken == photo.last_modified {
             photo.date_taken.clone_from(&modified);
         }
         photo.last_modified = modified;
         let mut writer = self.app.writer.lock().await;
-        let previous = self.existing(&photo.s3_key).await?;
-        if previous.as_ref().is_some_and(|p| p.status == "removed") {
-            bail!("Photo was removed");
+        let previous = self.existing(&original.key).await?;
+        if let Some(p) = &previous {
+            ensure!(p.status != "removed", "Photo was removed");
+            ensure!(p.id == photo.id, "File already exists");
         }
-        let mut edits = json!({});
-        if !tags.is_empty() {
-            let mut combined = if let Some(ref old) = previous {
-                sqlx::query_scalar::<_, Json<Vec<String>>>(
-                    "SELECT json_extract(json_patch(item,edits),'$.tags') FROM photos WHERE id=?",
-                )
-                .bind(&old.id)
-                .fetch_one(&self.app.db)
-                .await?
-                .0
-            } else {
-                photo.tags.clone()
-            };
-            for name in tags {
-                if !combined.contains(name) {
-                    combined.push(name.clone());
-                }
-            }
-            edits["tags"] = json!(combined);
-        }
+        let mut tx = self.app.db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT INTO photos(id,source,key,stamp,item,edits) VALUES(?,?,?,?,?,?)
+            "INSERT INTO photos(id,source,key,original_name,video,video_checksum,stamp,revision,item)
+             VALUES(?,?,?,?,?,?,?,?,json_remove(?,'$.tags'))
              ON CONFLICT(source,key) DO UPDATE SET
-               stamp=excluded.stamp,item=excluded.item,
-               edits=json_patch(photos.edits,excluded.edits),status='visible'",
+               stamp=excluded.stamp,revision=excluded.revision,item=excluded.item,status='visible'",
         )
         .bind(&photo.id)
         .bind(&self.source.id)
-        .bind(&photo.s3_key)
+        .bind(&original.key)
+        .bind(&original.original_name)
+        .bind(&original.video)
+        .bind(&original.video_checksum)
         .bind(fingerprint)
+        .bind(revision)
         .bind(Json(&photo))
-        .bind(Json(edits))
-        .execute(&self.app.db)
+        .execute(&mut *tx)
         .await?;
+        if let Some(job) = job {
+            sqlx::query("DELETE FROM retained_originals WHERE id=?")
+                .bind(&photo.id)
+                .execute(&mut *tx)
+                .await?;
+            // A second upload may have added tags while the decoder was busy.
+            // Read them at publication, and finish this file in the same commit.
+            let Json(mut names): Json<Vec<String>> = sqlx::query_scalar(
+                "UPDATE job_files SET state='done',error=NULL,updated=unixepoch(),photo_id=?
+                 WHERE job_id=? RETURNING tags",
+            )
+            .bind(&photo.id)
+            .bind(job)
+            .fetch_one(&mut *tx)
+            .await?;
+            if previous.is_none() {
+                let mut keywords: Vec<_> = photo
+                    .keywords
+                    .iter()
+                    .filter(|s| tags::valid(s) && !names.contains(s))
+                    .take(tags::LIMIT.saturating_sub(names.len()))
+                    .cloned()
+                    .collect();
+                keywords.append(&mut names);
+                names = keywords;
+            }
+            tags::add(
+                &mut tx,
+                &self.source.id,
+                std::slice::from_ref(&photo.id),
+                &names,
+            )
+            .await?;
+        }
+        tx.commit().await?;
         if let Some(old) = previous {
-            writer.retired.push(old.item.revision().to_owned());
+            writer.retired.push(old.revision);
         }
         writer.changed.insert(photo.id);
         Ok(())
     }
 
-    pub async fn prepare_import(&self, key: &str, live: Option<&str>) -> Result<Prepared> {
+    pub async fn prepare(&self, original: &Original) -> Result<Prepared> {
+        let key = &original.key;
+        let live = original.video.as_deref();
         let (stamp, modified) = self.metadata(key, live).await?;
-        let id = sqlx::query_scalar("SELECT id FROM photos WHERE source=? AND key=?")
-            .bind(&self.source.id)
-            .bind(key)
-            .fetch_optional(&self.app.db)
-            .await?
-            .unwrap_or_else(id);
+        // Only a previously indexed, unchanged companion is trusted. Processing
+        // jobs (including retries) have the upload digest but no trusted stamp.
+        if let Some(video) = live
+            && original.stamp.as_deref().is_none_or(|previous| {
+                previous.split_once('|').map(|p| p.1) != stamp.split_once('|').map(|p| p.1)
+            })
+        {
+            let digest = self.source.checksum(video).await?;
+            ensure!(
+                original.video_checksum == digest,
+                "Video changed since indexing"
+            );
+        }
         // A remote source needs a seekable input only while the decoders
         // and ExifTool are running. Retrying always reopens the original.
         let tmp;
@@ -299,7 +271,9 @@ impl<'a> Library<'a> {
             path
         } else {
             tmp = tempfile::tempdir_in(self.app.cfg.data.join("staging"))?;
-            let path = tmp.path().join(format!("image.{}", extension(key)));
+            let path = tmp
+                .path()
+                .join(format!("image.{}", extension(&original.original_name)));
             self.source
                 .download(key, &path, self.app.cfg.max_bytes)
                 .await?;
@@ -312,8 +286,9 @@ impl<'a> Library<'a> {
             &self.decoder,
             Input {
                 file: &file,
-                key,
-                id: &id,
+                name: &original.original_name,
+                expected_digest: &original.checksum,
+                id: &original.photo_id,
                 modified: &modified,
                 live_key: live,
             },
@@ -325,31 +300,38 @@ impl<'a> Library<'a> {
         })
     }
 
-    pub async fn store_upload(
-        &self,
-        job: &str,
-        entry: &Upload,
-        legacy: Option<&Path>,
-    ) -> Result<()> {
+    pub async fn store_upload(&self, job: &str, entry: &Upload) -> Result<()> {
+        let original = &entry.original;
+        let existing = self.existing(&original.key).await?;
         ensure!(
-            !self
-                .existing(&entry.key)
-                .await?
-                .is_some_and(|p| p.status == "removed"),
+            !existing.as_ref().is_some_and(|p| p.status == "removed"),
             "Photo was removed"
         );
         let mut missing = vec![];
-        for (key, idx) in std::iter::once((&entry.key, entry.index))
-            .chain(entry.video.as_ref().map(|(k, i)| (k, *i)))
+        for (key, idx) in std::iter::once((&original.key, entry.idx))
+            .chain(original.video.as_ref().zip(entry.video_idx))
         {
-            if let Some(dir) = legacy {
-                self.source
-                    .resume_upload(job, idx, key, &dir.join(idx.to_string()))
-                    .await?;
-            }
+            let idx = idx as usize;
             if !self.source.check_upload(job, idx, key).await? {
                 missing.push((key, idx));
             }
+        }
+        // Reserve the pair before the first write. The reservation outlives
+        // the job and is retired in the same transaction that indexes it.
+        // A repair already has a durable owner in photos.
+        if existing.is_none() {
+            sqlx::query(
+                "INSERT INTO retained_originals(id,source,checksum,video_checksum,key,video)
+                 VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+            )
+            .bind(&original.photo_id)
+            .bind(&self.source.id)
+            .bind(&original.checksum)
+            .bind(&original.video_checksum)
+            .bind(&original.key)
+            .bind(&original.video)
+            .execute(&self.app.db)
+            .await?;
         }
         for (key, idx) in missing {
             self.source.commit_upload(job, idx, key).await?;
@@ -357,65 +339,68 @@ impl<'a> Library<'a> {
         Ok(())
     }
 
-    pub async fn prepare_uploaded(&self, entry: &Upload) -> Result<Prepared> {
-        let existing = self.existing(&entry.key).await?;
-        ensure!(
-            !existing.as_ref().is_some_and(|p| p.status == "removed"),
-            "Photo was removed"
-        );
-        let live = entry
-            .video
-            .as_ref()
-            .map(|(key, _)| key.as_str())
-            .or_else(|| existing.as_ref()?.item.live_key());
-        self.prepare_import(&entry.key, live).await
-    }
-
     pub async fn delete(&self, id: &str) -> Result<()> {
         // A failed job may be retried after the owner has restored the photo.
         // Serialize the final status check and deletion with restore operations.
         let mut writer = self.app.writer.lock().await;
-        let Some(old): Option<Existing> =
-            sqlx::query_as("SELECT id,key,stamp,status,item FROM photos WHERE source=? AND id=?")
-                .bind(&self.source.id)
-                .bind(id)
-                .fetch_optional(&self.app.db)
-                .await?
+        let Some(old): Option<Existing> = sqlx::query_as(
+            "SELECT id,key,video,stamp,status,revision FROM photos WHERE source=? AND id=?",
+        )
+        .bind(&self.source.id)
+        .bind(id)
+        .fetch_optional(&self.app.db)
+        .await?
         else {
             return Ok(());
         };
         ensure!(old.status != "visible", "Photo is published");
-        self.source.guard(&old.key).await?;
-        if self.source.op.exists(&old.key).await? {
-            let (stamp, _) = self.metadata(&old.key, old.item.live_key()).await?;
-            ensure!(stamp == old.stamp, "Object changed since last sync");
-            self.source.op.delete(&old.key).await?;
-        }
-        if let Some(video) = old.item.live_key() {
-            self.source.guard(video).await?;
+        // Repairs use this row as the owner of their destination. The upload
+        // worker releases the writer lock between choosing it and writing it.
+        let repairing: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM job_files f JOIN jobs j ON j.id=f.job_id
+             WHERE f.photo_id=? AND f.duplicate=0 AND f.state!='done'
+               AND j.state IN ('queued','running') AND j.kind IN ('upload','process'))",
+        )
+        .bind(id)
+        .fetch_one(&self.app.db)
+        .await?;
+        ensure!(!repairing, "Upload pending");
+        // Either member of a Live Photo may already be missing. Check every
+        // remaining object before deleting either one.
+        let mut image_stamp = old.stamp.as_str();
+        let mut delete_video = None;
+        if let Some(video) = old.video.as_deref() {
+            let (image, movie) = old
+                .stamp
+                .split_once(&format!("|{video}|"))
+                .context("Object changed since indexing")?;
+            image_stamp = image;
             let shared: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM photos WHERE source=? AND id!=?
-                 AND json_extract(item,'$.video.s3Key')=?)",
+                 AND video=?)",
             )
             .bind(&self.source.id)
             .bind(id)
             .bind(video)
             .fetch_one(&self.app.db)
             .await?;
-            if !shared && self.source.op.exists(video).await? {
-                let meta = self.source.op.stat(video).await?;
-                ensure!(
-                    old.stamp.ends_with(&format!("|{video}|{}", stamp(&meta))),
-                    "Video changed since last sync"
-                );
-                self.source.op.delete(video).await?;
+            if !shared && let Some(current) = self.source.original_stamp(video).await? {
+                ensure!(current == movie, "Video changed since indexing");
+                delete_video = Some(video);
             }
+        }
+        if let Some(current) = self.source.original_stamp(&old.key).await? {
+            ensure!(current == image_stamp, "Object changed since indexing");
+            self.source.op.delete(&old.key).await?;
+        }
+        if let Some(video) = delete_video {
+            self.source.op.delete(video).await?;
         }
         sqlx::query("DELETE FROM photos WHERE id=?")
             .bind(id)
             .execute(&self.app.db)
             .await?;
-        writer.retired.push(old.item.revision().to_owned());
+        writer.retired.push(old.revision);
         writer.changed.insert(id.to_owned());
         Ok(())
     }
@@ -458,46 +443,24 @@ pub async fn publish(app: &App) -> crate::error::Result<()> {
             std::mem::take(&mut writer.retired),
         )
     };
-    let cache = app.cfg.data.join("cache");
     for rev in retired {
         remove_derivatives(app, &source, &rev).await;
-        if storage::valid_id(&rev)
-            && let Err(e) = fs::remove_dir_all(cache.join(&rev)).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(%e, "Cache cleanup failed");
-        }
     }
     Ok(())
 }
 
-// Only startup needs a full scan to catch interrupted operations.
+// Recover interrupted publications without listing the storage backend.
 pub async fn sweep(app: &App) -> Result<()> {
-    let keep: Vec<String> =
-        sqlx::query_scalar("SELECT substr(json_extract(item,'$.thumbnailUrl'),-32) FROM photos")
-            .fetch_all(&app.db)
-            .await?;
-    let revisions: HashSet<_> = keep.into_iter().collect();
     let source = app.snapshot.load().source.clone();
-    let owned: Vec<String> =
-        sqlx::query_scalar("SELECT revision FROM preview_revisions WHERE source=?")
-            .bind(&source.id)
-            .fetch_all(&app.db)
-            .await?;
-    for rev in owned {
-        if !revisions.contains(&rev) {
-            remove_derivatives(app, &source, &rev).await;
-        }
-    }
-    let mut entries = fs::read_dir(app.cfg.data.join("cache")).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if (name.starts_with(".tmp") || storage::valid_id(&name))
-            && !revisions.contains(name.as_str())
-            && entry.file_type().await?.is_dir()
-        {
-            fs::remove_dir_all(entry.path()).await?;
-        }
+    let stale: Vec<String> = sqlx::query_scalar(
+        "SELECT revision FROM preview_revisions WHERE source=?1
+         EXCEPT SELECT revision FROM photos WHERE source=?1",
+    )
+    .bind(&source.id)
+    .fetch_all(&app.db)
+    .await?;
+    for rev in stale {
+        remove_derivatives(app, &source, &rev).await;
     }
     Ok(())
 }

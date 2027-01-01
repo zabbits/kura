@@ -12,17 +12,39 @@ type Props = { ask: (q: Question) => void }
 const icons: Record<Job['kind'], IconName> = {
   upload: 'upload',
   process: 'pic',
-  sync: 'refresh-2',
   rebuild: 'refresh-2',
   delete: 'delete-2',
 }
 
 const clock = new Intl.DateTimeFormat(locale, { timeStyle: 'medium', hour12: false })
 
-function PhotoDetails({ job }: { job: Job }) {
+function JobActions({ id, kind, ask }: Props & Pick<Job, 'id' | 'kind'>) {
+  function discard() {
+    ask({
+      title: t('jobs.discard'),
+      body: t(kind === 'process' ? 'jobs.discardProcess' : 'jobs.discardHelp'),
+      action: t('jobs.dismiss'),
+      danger: true,
+      run: async () => {
+        await api(`jobs/${id}`, 'DELETE')
+        void update('jobs')
+      },
+    })
+  }
+  return (
+    <div className="line">
+      <Button icon="refresh-2" onClick={() => void sendTask(`jobs/${id}/retry`).catch(report)}>
+        {t('common.retry')}
+      </Button>
+      <Tool label={t('jobs.discard')} icon="close" onClick={discard} />
+    </div>
+  )
+}
+
+function PhotoDetails({ job, ask }: Props & { job: Job }) {
   const [open, setOpen] = useState(false)
   const { data, error, refetch } = useQuery({
-    queryKey: ['job-files', job.id, job.state],
+    queryKey: ['job-files', job.id, job.state, job.total, job.failed],
     queryFn: () => api<JobFile[]>(`jobs/${job.id}/files`),
     enabled: open,
     staleTime: 0,
@@ -42,13 +64,16 @@ function PhotoDetails({ job }: { job: Job }) {
               ? t(`jobs.${state}`)
               : t(`upload.${state}`)
             return (
-              <li key={file.idx}>
+              <li key={file.jobId}>
                 <time title={date(file.updated)} dateTime={new Date(file.updated * 1000).toISOString()}>
                   {clock.format(file.updated * 1000)}
                 </time>
-                <bdi title={file.key}>{file.key}</bdi>
-                <span className={state === 'failed' ? 'red' : ''}>{label}</span>
+                <bdi title={file.name}>{file.name}</bdi>
+                <span className={state === 'failed' ? 'red' : ''}>
+                  {file.addedTags ? t('upload.merged', file.addedTags) : label}
+                </span>
                 {file.error && <span className="red">{errorText(file.error)}</span>}
+                {job.total > 1 && state === 'failed' && <JobActions id={file.jobId} kind={job.kind} ask={ask} />}
               </li>
             )
           })}
@@ -69,26 +94,14 @@ export function Activity({ ask }: Props) {
   if (!data.length) {
     return <Empty icon="task" title={t('jobs.empty')} hint={t('jobs.hint')} />
   }
-  function discard(job: Job) {
-    ask({
-      title: t('jobs.discard'),
-      body: t(job.kind === 'process' ? 'jobs.discardProcess' : 'jobs.discardHelp'),
-      action: t('jobs.dismiss'),
-      danger: true,
-      run: async () => {
-        await api(`jobs/${job.id}`, 'DELETE')
-        update('jobs')
-      },
-    })
-  }
   return (
     <div className="page-scroll">
       <section className="list-page">
         {data.map((job) => {
           const failed = job.state === 'failed'
-          const batch = job.uploadId ?? job.id
+          const batch = job.batchId ?? job.id
           return (
-            <article className="job" key={job.id}>
+            <article className="job" key={`${batch}-${job.kind}`}>
               <div className="list-icon">
                 <SymbolIcon name={icons[job.kind]} size={20} />
               </div>
@@ -110,32 +123,29 @@ export function Activity({ ask }: Props) {
                   ) : (
                     job.state === 'done' && <span>{t('jobs.unchanged')}</span>
                   )}
+                  {job.duplicates > 0 && <span>{t('upload.duplicates', job.duplicates)}</span>}
+                  {job.addedTags > 0 && <span>{t('upload.addedTags', job.addedTags)}</span>}
                   {job.failed > 0 && <span className="red">{t('jobs.failedCount', job.failed)}</span>}
                 </div>
                 {active(job) && <progress max={job.total || 1} value={job.total ? job.done : undefined} />}
               </div>
-              {failed ? (
-                <div className="line">
-                  <Button icon="refresh-2" onClick={() => void sendTask(`jobs/${job.id}/retry`).catch(report)}>
-                    {t('common.retry')}
-                  </Button>
-                  <Tool label={t('jobs.discard')} icon="close" onClick={() => discard(job)} />
-                </div>
+              {failed && (!job.hasFiles || job.total === 1) ? (
+                <JobActions id={job.id} kind={job.kind} ask={ask} />
               ) : (
                 <span className="status-icon">
                   <SymbolIcon
-                    name={job.state === 'done' ? 'check-circle' : job.state === 'queued' ? 'clock' : 'loading'}
+                    name={failed ? 'alert' : job.state === 'done' ? 'check-circle' : job.state === 'queued' ? 'clock' : 'loading'}
                     size={20}
                   />
                 </span>
               )}
-              {job.hasFiles && <PhotoDetails job={job} />}
+              {job.hasFiles && <PhotoDetails job={job} ask={ask} />}
               {job.message && (
                 <div className="job-error" data-files={job.message.includes('\t')}>
-                  {job.message.split('\n').map((line) => {
+                  {job.message.split('\n').map((line, i) => {
                     const [code, file] = line.split('\t')
                     return (
-                      <div key={line}>
+                      <div key={i}>
                         {file && (
                           <strong>
                             {file}

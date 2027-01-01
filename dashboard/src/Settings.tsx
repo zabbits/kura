@@ -77,7 +77,6 @@ function siteFields(site: Site) {
     ...site,
     thumbSize: String(site.thumbSize),
     quality: String(site.quality),
-    scanMinutes: site.scanMinutes ? String(site.scanMinutes) : null,
   }
 }
 
@@ -94,7 +93,6 @@ function useSite(site: Site) {
       ...fields,
       thumbSize: Number(fields.thumbSize),
       quality: Number(fields.quality),
-      scanMinutes: Number(fields.scanMinutes ?? 0),
     })
     await update('settings')
     reset()
@@ -288,18 +286,14 @@ function Storage({ settings, ask }: { settings: Settings, ask: Ask }) {
               setDraft({ ...draft, driver, prefix: driver === settings.storage.driver ? settings.storage.prefix : '' })
             }}
           >
-            <SymbolIcon name={driver === 'local' ? 'folder-open' : 'cloud'} size={21} />
+            <SymbolIcon name={driver === 'local' ? 'storage' : 'cloud'} size={21} />
             {t(driver === 'local' ? 'storage.local' : 'storage.s3')}
             {driver === draft.driver && <SymbolIcon name="check-circle" size={17} />}
           </button>
         ))}
       </div>
       <p className="help">{t('storage.help')}</p>
-      {draft.driver === 'local' ? (
-        <Field label={t('storage.root')}>
-          <input value={settings.localRoot} readOnly />
-        </Field>
-      ) : (
+      {draft.driver === 's3' && (
         <>
           <Field label={t('storage.endpoint')}>
             <input type="url" placeholder="https://s3.example.com" {...bind('endpoint')} />
@@ -340,7 +334,7 @@ function Storage({ settings, ask }: { settings: Settings, ask: Ask }) {
 }
 
 function ProcessingField({ name, label, unit, min, max, value, change }: {
-  name: 'size' | 'quality' | 'scan'
+  name: 'size' | 'quality'
   label: string
   unit: string
   min: number
@@ -354,18 +348,16 @@ function ProcessingField({ name, label, unit, min, max, value, change }: {
   return (
     <div className="process-field">
       <label htmlFor={id}>{label}</label>
-      {name !== 'scan' && (
-        <input
-          type="range"
-          aria-label={label}
-          aria-valuetext={`${bounded} ${unit}`}
-          min={min}
-          max={max}
-          value={bounded}
-          onChange={onChange}
-          style={{ backgroundSize: `${(bounded - min) * 100 / (max - min)}% 4px, 100% 4px` }}
-        />
-      )}
+      <input
+        type="range"
+        aria-label={label}
+        aria-valuetext={`${bounded} ${unit}`}
+        min={min}
+        max={max}
+        value={bounded}
+        onChange={onChange}
+        style={{ backgroundSize: `${(bounded - min) * 100 / (max - min)}% 4px, 100% 4px` }}
+      />
       <div className="process-number">
         <input
           type="number"
@@ -387,13 +379,6 @@ function ProcessingField({ name, label, unit, min, max, value, change }: {
 
 function Processing({ site, ask }: { site: Site, ask: Ask }) {
   const { draft, edit, save } = useSite(site)
-  const lastIntervalRef = useRef('60')
-  function toggleSync(enabled: boolean) {
-    if (!enabled && draft.scanMinutes && Number(draft.scanMinutes) > 0) {
-      lastIntervalRef.current = draft.scanMinutes
-    }
-    edit('scanMinutes', enabled ? lastIntervalRef.current : null)
-  }
   function rebuild() {
     ask({
       title: t('process.rebuild'),
@@ -432,25 +417,6 @@ function Processing({ site, ask }: { site: Site, ask: Ask }) {
           value={draft.quality}
           change={value => edit('quality', value)}
         />
-      </section>
-      <section className="processing">
-        <Toggle
-          title={t('process.sync')}
-          hint={t('process.syncHelp')}
-          checked={draft.scanMinutes !== null}
-          change={toggleSync}
-        />
-        {draft.scanMinutes !== null && (
-          <ProcessingField
-            name="scan"
-            label={t('process.interval')}
-            unit={t('process.minutes')}
-            min={1}
-            max={10080}
-            value={draft.scanMinutes}
-            change={value => edit('scanMinutes', value)}
-          />
-        )}
       </section>
     </Form>
   )

@@ -5,7 +5,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { api, notify, report, sendTask, update } from './api'
 import { leaveDraft, useEdits, useSave } from './draft'
-import { bytes, date, t, tags } from './i18n'
+import { bytes, date, t } from './i18n'
+import type { TagSelection } from './Tags'
+import { selectedTags, TagField } from './Tags'
 import type { LibraryStatus, Photo, Photos, Summary } from './types'
 import type { Question } from './ui'
 import { Button, Empty, Failure, Field, Loader, Modal, SymbolIcon, Tool } from './ui'
@@ -51,10 +53,11 @@ function Editor({
   const { busy, save } = useSave()
   const [preview, setPreview] = useState<'original' | 'thumbnail'>()
   const visible = photo.status === 'visible'
-  const { draft, changed, edit, merge, reset } = useEdits({
+  const { draft, changed, edit, patch, merge, reset } = useEdits({
     title: photo.title,
     description: photo.description,
-    tags: photo.tags.join(', '),
+    tags: photo.tags,
+    tagInput: '',
   })
   function run(action: PhotoAction) {
     leaveDraft(() => {
@@ -62,7 +65,7 @@ function Editor({
       act(action)
     })
   }
-  function bind(key: keyof typeof draft) {
+  function bind(key: 'title' | 'description') {
     return {
       value: draft[key],
       onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => edit(key, e.target.value),
@@ -76,8 +79,8 @@ function Editor({
       if (!fields) {
         return
       }
-      const names = fields.tags === photo.tags.join(', ') ? photo.tags : tags(fields.tags)
-      await api(`photos/${photo.id}`, 'PATCH', { ...fields, tags: names })
+      const { title, description } = fields
+      await api(`photos/${photo.id}`, 'PATCH', { title, description, tags: selectedTags(fields) })
       await update('library')
       reset()
       notify(t('common.saved'))
@@ -94,7 +97,7 @@ function Editor({
         <Thumbnail item={photo} />
       </button>
       <div className="file-summary">
-        <strong>{photo.s3Key.split('/').pop()}</strong>
+        <strong>{photo.originalName}</strong>
         <div>
           {photo.format}
           {' '}
@@ -141,9 +144,7 @@ function Editor({
             maxLength={3300}
           />
         </Field>
-        <Field label={t('photo.tags')}>
-          <input name="tags" placeholder={t('photo.tagsHint')} {...bind('tags')} />
-        </Field>
+        <TagField disabled={busy} value={draft} change={patch} />
         <Button type="submit" busy={busy} disabled={!changed} kind="primary">
           {t('common.save')}
         </Button>
@@ -167,8 +168,6 @@ function Editor({
             <dd>{photo.exif.LensModel}</dd>
           </>
         )}
-        <dt>{t('photo.key')}</dt>
-        <dd>{photo.s3Key}</dd>
       </dl>
       {photo.location && (
         <p className="tip">
@@ -187,6 +186,11 @@ function Editor({
               {t('grid.hide')}
             </Button>
           </>
+        )}
+        {photo.status === 'missing' && (
+          <Button icon="refresh-2" onClick={() => run('rebuild')}>
+            {t('grid.rebuild')}
+          </Button>
         )}
         {photo.status === 'removed' && (
           <Button icon="restore" onClick={() => run('restore')}>
@@ -233,12 +237,15 @@ function Editor({
 
 function TagsDialog({ ids, close, finish }: { ids: string[], close: () => void, finish: () => void }) {
   const [busy, setBusy] = useState(false)
+  const [selection, setSelection] = useState<TagSelection>({ tags: [], tagInput: '' })
+  const tags = selectedTags(selection)
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!tags.length) return
     const form = new FormData(event.currentTarget)
     setBusy(true)
     try {
-      await api('photos/batch', 'POST', { ids, action: form.get('action'), tags: tags(String(form.get('tags'))) })
+      await api('photos/batch', 'POST', { ids, action: form.get('action'), tags })
       update('library')
       finish()
       close()
@@ -254,22 +261,20 @@ function TagsDialog({ ids, close, finish }: { ids: string[], close: () => void, 
   return (
     <Modal title={t('grid.editTags')} close={close} locked={busy} variant="tag-modal">
       <form onSubmit={submit}>
-        <div className="pair">
+        <div className="tag-fields">
           <Field label={t('grid.selection', ids.length)}>
             <select name="action" disabled={busy}>
               <option value="addTags">{t('grid.addTags')}</option>
               <option value="removeTags">{t('grid.removeTags')}</option>
             </select>
           </Field>
-          <Field label={t('photo.tags')}>
-            <input name="tags" required placeholder={t('photo.tagsHint')} disabled={busy} />
-          </Field>
+          <TagField disabled={busy} value={selection} change={setSelection} />
         </div>
         <div className="modal-actions">
           <Button onClick={close} kind="quiet" disabled={busy}>
             {t('common.cancel')}
           </Button>
-          <Button type="submit" busy={busy} kind="primary">
+          <Button type="submit" busy={busy} disabled={!tags.length} kind="primary">
             {t('common.save')}
           </Button>
         </div>
@@ -427,9 +432,9 @@ export function Library({ status, mobile, summary, tag, clearTag, ask }: Props) 
         await sendTask('photos/batch', { action, ids })
       }
       else {
-        const { needsSync } = await api<{ needsSync: number }>('photos/batch', 'POST', { action, ids })
-        if (needsSync) {
-          notify(t('grid.stale', needsSync), true)
+        const { needsRebuild } = await api<{ needsRebuild: number }>('photos/batch', 'POST', { action, ids })
+        if (needsRebuild) {
+          notify(t('grid.stale', needsRebuild), true)
         }
         else {
           notify(t('common.saved'))
@@ -554,6 +559,9 @@ export function Library({ status, mobile, summary, tag, clearTag, ask }: Props) 
                   onChange={({ target: { value } }) => closeEditor(() => setFilters({ ...filters, [key]: value }))}
                 >
                   <option value="">{t('grid.all')}</option>
+                  {key === 'tag' && filters.tag && !summary.tags.includes(filters.tag) && (
+                    <option>{filters.tag}</option>
+                  )}
                   {summary[key === 'tag' ? 'tags' : key === 'camera' ? 'cameras' : 'lenses'].map(option => (
                     <option key={option}>{option}</option>
                   ))}
@@ -591,6 +599,11 @@ export function Library({ status, mobile, summary, tag, clearTag, ask }: Props) 
                   {t('grid.hide')}
                 </Button>
               </>
+            )}
+            {status === 'missing' && (
+              <Button kind="quiet" icon="refresh-2" onClick={() => act('rebuild')}>
+                {t('grid.rebuild')}
+              </Button>
             )}
             {status === 'removed' && (
               <Button kind="quiet" icon="restore" onClick={() => act('restore')}>

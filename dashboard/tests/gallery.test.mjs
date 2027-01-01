@@ -74,8 +74,11 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
     assert.ok(accepted.includes(ext), `Upload should accept Afilmory's ${ext} files`)
   }
   await picker.setInputFiles(file)
-  await page.locator('input[name=folder]').fill('沿海/冬')
-  await page.locator('.upload-dialog input[name=tags]').fill('Ocean, Film')
+  assert.equal(await page.locator('input[name=folder]').count(), 0)
+  const tag = page.locator('.upload-dialog input[name=tags]')
+  await tag.fill('Ocean')
+  await tag.press('Enter')
+  await tag.fill('Film')
   await page.locator('.upload-dialog .primary').click()
   await page.locator('.picture').click()
   const title = 'First light & sea'
@@ -93,7 +96,9 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
   assert.equal(manifest.data.length, 1)
   const photo = manifest.data[0]
   assert.equal(photo.title, title)
-  assert.deepEqual(photo.tags.sort(), ['Ocean', 'Film', '沿海', '冬'].sort())
+  assert.equal(photo.s3Key, `${photo.id}.jpg`)
+  assert.ok(!JSON.stringify(photo).includes('originals/'))
+  assert.deepEqual(photo.tags.sort(), ['Ocean', 'Film'].sort())
   await visitor.waitForFunction(() => Array.from(document.images).some(img => img.naturalWidth === 300))
   assert.equal(await visitor.evaluate(() => window.__SITE_CONFIG__.viewer.regions.labelPlacement), 'floating')
   await visitor.getByText('Kura ICP 123').waitFor()
@@ -115,8 +120,8 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
   assert.equal((await visitor.request.get(origin + photo.originalUrl)).status(), 200)
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390)
 
-  // Switch to an existing directory, scan its contents, and return to the
-  // original library. The edited title and public URL must survive both swaps.
+  // Existing files outside the database stay private. An explicit upload
+  // of the same content is independent in another storage namespace.
   await page.setViewportSize({ width: 1440, height: 900 })
   const directory = join(dir, 'photos', 'mountains')
   await mkdir(directory)
@@ -124,9 +129,9 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
   const selectLibrary = async (prefix) => {
     await page.locator('.nav-link').filter({ hasText: 'Settings' }).click()
     await page.locator('.panel-tabs').getByText('Storage').click()
-    await page.getByLabel('Subfolder or prefix').fill(prefix)
+    await page.getByLabel('Storage prefix').fill(prefix)
     await page.getByRole('button', { name: 'Test connection' }).click()
-    await page.getByText('Listing succeeded').waitFor()
+    await page.getByText('Storage check passed').waitFor()
     await page.locator('.preferences .primary').click()
     await page.getByRole('dialog').getByRole('button', { name: 'Save changes' }).click()
     await page.getByRole('dialog').waitFor({ state: 'detached' })
@@ -135,8 +140,10 @@ it('publish, view, unpublish and restore without rebuilding the gallery', { time
   await selectLibrary('mountains')
   await page.getByText('Add your first photo').waitFor()
   assert.equal((await visitor.request.get(origin + photo.originalUrl)).status(), 404)
-  await page.locator('.sync-action').click()
-  await page.getByRole('dialog').getByRole('button', { name: 'Start sync' }).click()
+  assert.equal(await page.locator('.sync-action').count(), 0)
+  await page.locator('.top-actions .primary').click()
+  await picker.setInputFiles(join(directory, 'snow.jpg'))
+  await page.locator('.upload-dialog .primary').click()
   await page.getByRole('button', { name: 'snow', exact: true }).waitFor()
   await selectLibrary('')
   await page.getByRole('button', { name: title, exact: true }).waitFor()

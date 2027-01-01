@@ -395,7 +395,8 @@ b {
   color: var(--subtle);
   min-width: 0;
 }
-.field > span {
+.field > span,
+.field > label {
   font-size: 12px;
   font-weight: 550;
   color: var(--subtle);
@@ -775,16 +776,6 @@ progress::-moz-progress-bar {
   }
   .login-title {
     text-align: center;
-  }
-}
-@media (max-width: 760px) {
-  .sync-action span {
-    display: none;
-  }
-  .top-actions > .sync-action {
-    width: 34px;
-    height: 34px;
-    padding: 0;
   }
 }
 @media (max-width: 560px) {

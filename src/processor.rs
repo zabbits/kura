@@ -28,6 +28,7 @@ pub struct Photo {
     pub id: String,
     pub title: String,
     pub description: String,
+    #[serde(default)]
     pub tags: Vec<String>,
     pub date_taken: String,
     pub original_url: String,
@@ -51,12 +52,6 @@ pub struct Photo {
     pub hdr: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video: Option<Value>,
-}
-
-impl Photo {
-    pub fn live_key(&self) -> Option<&str> {
-        self.video.as_ref()?.get("s3Key")?.as_str()
-    }
 }
 
 const EXIF_FIELDS: &str = "Orientation# Make Model Software Artist Copyright
@@ -341,7 +336,8 @@ fn name_and_date(key: &str, exif: &Value, modified: &str) -> (String, String) {
 
 pub struct Input<'a> {
     pub file: &'a Path,
-    pub key: &'a str,
+    pub name: &'a str,
+    pub expected_digest: &'a str,
     pub id: &'a str,
     pub modified: &'a str,
     pub live_key: Option<&'a str>,
@@ -349,6 +345,7 @@ pub struct Input<'a> {
 
 pub struct Processed {
     pub photo: Photo,
+    pub revision: String,
     pub thumb: Vec<u8>,
     pub card: Vec<u8>,
 }
@@ -361,7 +358,8 @@ pub async fn process(
 ) -> Result<Processed> {
     let Input {
         file,
-        key,
+        name,
+        expected_digest,
         id,
         modified,
         live_key,
@@ -371,8 +369,14 @@ pub async fn process(
         size > 0 && size <= cfg.max_bytes as u64,
         "Invalid image size"
     );
-    let ext = extension(key);
-    let (mut exif, digest) = tokio::try_join!(read_exif(cfg, file), digest_file(file))?;
+    let ext = extension(name);
+    let (exif, digest) = tokio::join!(read_exif(cfg, file), digest_file(file));
+    let digest = digest?;
+    ensure!(
+        expected_digest == digest,
+        "Object changed during processing"
+    );
+    let mut exif = exif?;
     let orientation = exif["Orientation"]
         .as_u64()
         .and_then(|n| u8::try_from(n).ok())
@@ -396,11 +400,7 @@ pub async fn process(
     drop(permit);
     let keywords = keywords(&exif);
     let regions = regions(&exif["RegionInfo"]);
-    let mut tags = BTreeSet::from_iter(keywords.iter().cloned());
-    if let Some((dirs, _)) = key.rsplit_once('/') {
-        tags.extend(dirs.split('/').map(str::to_string));
-    }
-    let (title, date_taken) = name_and_date(key, &exif, modified);
+    let (title, date_taken) = name_and_date(name, &exif, modified);
     let location = location(&exif);
     let hdr = exif["MPImageType"] == "Gain Map Image"
         || exif["UniformResourceName"] == "urn:iso:std:iso:ts:21496:-1"
@@ -423,7 +423,7 @@ pub async fn process(
     );
     let video = if let Some(live) = live_key {
         Some(
-            json!({"type":"live-photo","videoUrl":format!("/media/{id}/video.{}?v={rev}",extension(live)),"s3Key":live}),
+            json!({"type":"live-photo","videoUrl":format!("/media/{id}/video.{}?v={rev}",extension(live)),"s3Key":format!("{id}.{}",extension(live))}),
         )
     } else {
         embedded
@@ -447,8 +447,8 @@ pub async fn process(
         title,
         date_taken,
         description: String::new(),
-        tags: tags.into_iter().collect(),
-        original_url: format!("/media/{id}/original.{}?v={rev}", extension(key)),
+        tags: Vec::new(),
+        original_url: format!("/media/{id}/original.{}?v={rev}", extension(name)),
         thumbnail_url: format!("/media/{id}/thumb.jpg?v={rev}"),
         og_image_url: format!("/og/{id}?v={rev}"),
         width,
@@ -458,7 +458,7 @@ pub async fn process(
         last_modified: modified.into(),
         size,
         digest,
-        s3_key: key.into(),
+        s3_key: format!("{id}.{}", extension(name)),
         exif,
         location,
         keywords,
@@ -468,13 +468,12 @@ pub async fn process(
         hdr,
         video,
     };
-    Ok(Processed { photo, thumb, card })
-}
-
-impl Photo {
-    pub fn revision(&self) -> &str {
-        self.thumbnail_url.rsplit_once("?v=").unwrap().1
-    }
+    Ok(Processed {
+        photo,
+        revision: rev,
+        thumb,
+        card,
+    })
 }
 
 #[cfg(test)]

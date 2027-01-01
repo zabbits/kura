@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sqlx::{
     SqlitePool,
+    migrate::MigrateError,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
     types::Json,
 };
@@ -132,9 +133,7 @@ impl Config {
         let lock = fs::File::create(self.data.join("server.lock"))?;
         lock.try_lock()
             .context("Another Kura process uses this data directory")?;
-        for dir in ["cache", "staging"] {
-            fs::create_dir_all(self.data.join(dir))?;
-        }
+        fs::create_dir_all(self.data.join("staging"))?;
         Ok(lock)
     }
 }
@@ -150,7 +149,22 @@ pub async fn database(root: &Path) -> Result<SqlitePool> {
         .max_connections(5)
         .connect_with(options)
         .await?;
-    sqlx::migrate!().run(&pool).await?;
+    if let Err(error) = sqlx::migrate!().run(&pool).await {
+        if matches!(error, MigrateError::VersionMismatch(6))
+            || (matches!(error, MigrateError::ExecuteMigration(_, 6))
+                && sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM photos) OR EXISTS(SELECT 1 FROM job_files)",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(false))
+        {
+            return Err(error).context(
+                "This storage layout cannot upgrade an existing photo library. To start a new library, point KURA_DATA to a fresh directory and keep the old one intact.",
+            );
+        }
+        return Err(error.into());
+    }
     Ok(pool)
 }
 
@@ -198,7 +212,6 @@ pub struct Site {
     pub icp: String,
     pub police: String,
     pub comments: bool,
-    pub scan_minutes: u32,
     pub thumb_size: u32,
     pub quality: u8,
 }
@@ -221,7 +234,6 @@ impl Default for Site {
             icp: String::new(),
             police: String::new(),
             comments: true,
-            scan_minutes: 0,
             thumb_size: 960,
             quality: 85,
         }
@@ -258,7 +270,6 @@ impl Site {
             && [&self.icp, &self.police]
                 .iter()
                 .all(|s| s.len() <= 200 && !s.chars().any(char::is_control))
-            && self.scan_minutes <= 10080
             && (320..=2560).contains(&self.thumb_size)
             && (40..=100).contains(&self.quality)
     }

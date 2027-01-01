@@ -7,24 +7,19 @@ use axum::{
     routing::get,
 };
 use http_range_header::parse_range_header;
-use sqlx::types::Json;
-use tokio_util::io::ReaderStream;
 
 use crate::{
     App,
     error::{Error, Result},
-    processor::Photo,
     storage::{Source, extension, mime},
 };
 
 async fn derivative(
-    app: &App,
     source: &Source,
-    photo: &Photo,
+    revision: &str,
     file: &str,
     headers: &HeaderMap,
 ) -> Result<Response> {
-    let revision = photo.revision();
     let key = source
         .derivative_key(revision, file)
         .await
@@ -36,18 +31,7 @@ async fn derivative(
     {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
     }
-    let body = match source.op.read(&key).await {
-        Ok(bytes) => Body::from(bytes.to_bytes()),
-        Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
-            // Existing libraries keep serving their old revisions until a rebuild.
-            let path = app.cfg.data.join("cache").join(revision).join(file);
-            let legacy = tokio::fs::File::open(path)
-                .await
-                .map_err(|_| Error::MISSING)?;
-            Body::from_stream(ReaderStream::new(legacy))
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let body = Body::from(source.op.read(&key).await?.to_bytes());
     Response::builder()
         .header(header::CONTENT_TYPE, "image/jpeg")
         .header(header::ETAG, etag)
@@ -62,13 +46,13 @@ pub async fn private_thumb(
     headers: HeaderMap,
 ) -> Result<Response> {
     let source = app.snapshot.load().source.clone();
-    let Json(item): Json<Photo> =
-        sqlx::query_scalar("SELECT item FROM photos WHERE id=? AND source=?")
+    let revision: String =
+        sqlx::query_scalar("SELECT revision FROM photos WHERE id=? AND source=?")
             .bind(id)
             .bind(&source.id)
             .fetch_one(&app.db)
             .await?;
-    derivative(&app, &source, &item, "thumb.jpg", &headers).await
+    derivative(&source, &revision, "thumb.jpg", &headers).await
 }
 
 async fn og(
@@ -77,12 +61,13 @@ async fn og(
     headers: HeaderMap,
 ) -> Result<Response> {
     let snap = app.snapshot.load_full();
-    derivative(&app, &snap.source, snap.photo(&id)?, "og.jpg", &headers).await
+    derivative(&snap.source, &snap.entry(&id)?.revision, "og.jpg", &headers).await
 }
 
 async fn original(
     source: &Source,
     key: &str,
+    filename: &str,
     headers: &HeaderMap,
     method: Method,
 ) -> Result<Response> {
@@ -93,7 +78,7 @@ async fn original(
         return Err(Error::MISSING);
     }
     let mut builder = Response::builder()
-        .header(header::CONTENT_TYPE, mime(key))
+        .header(header::CONTENT_TYPE, mime(filename))
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "public, no-cache")
         .header("content-security-policy", "default-src 'none'; sandbox");
@@ -142,20 +127,20 @@ async fn media(
     method: Method,
 ) -> Result<Response> {
     let snap = app.snapshot.load_full();
-    let photo = snap.photo(&id)?;
+    let entry = snap.entry(&id)?;
     if file == "thumb.jpg" {
-        return derivative(&app, &snap.source, photo, "thumb.jpg", &headers).await;
+        return derivative(&snap.source, &entry.revision, "thumb.jpg", &headers).await;
     }
-    let key = if file == format!("original.{}", extension(&photo.s3_key)) {
-        &photo.s3_key
-    } else if let Some(live) = photo.live_key()
+    let key = if file == format!("original.{}", entry.photo.format.to_ascii_lowercase()) {
+        entry.key.as_str()
+    } else if let Some(live) = entry.video.as_deref()
         && file == format!("video.{}", extension(live))
     {
         live
     } else {
         return Err(Error::MISSING);
     };
-    original(&snap.source, key, &headers, method).await
+    original(&snap.source, key, &file, &headers, method).await
 }
 
 pub fn routes() -> Router<App> {
