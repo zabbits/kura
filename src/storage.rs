@@ -1,21 +1,23 @@
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, ensure};
 use futures_util::TryStreamExt;
-use opendal::{Metadata, MetadataBuilder, Operator, services};
+use opendal::{Metadata, Operator, services};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
 };
+use tokio_util::io::StreamReader;
 use url::Url;
 
 use crate::config::Config;
+
+const UPLOADS: &str = "uploads";
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +147,7 @@ pub fn mime(key: &str) -> &'static str {
 
 pub struct Source {
     pub op: Operator,
+    incoming: Operator,
     pub id: String,
     pub config: Storage,
     local: Option<PathBuf>,
@@ -173,52 +176,33 @@ async fn check_path(root: &Path, key: &str) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || check_components(&root, &relative)).await?
 }
 
-// A local walk needs one non-following metadata lookup per file. Do the walk
-// on a blocking thread rather than dispatching several tasks for each entry.
-fn local_inventory(root: &Path, prefix: &Path) -> anyhow::Result<BTreeMap<String, Metadata>> {
-    let mut files = BTreeMap::new();
-    let mut dirs = vec![String::new()];
-    while let Some(dir) = dirs.pop() {
-        let relative = prefix.join(&dir);
-        check_components(root, &relative)?;
-        for entry in std::fs::read_dir(root.join(relative))? {
-            let entry = entry?;
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let key = format!("{dir}{name}");
-            if !safe_key(&key) {
-                continue;
-            }
-            // DirEntry::metadata does not follow symlinks, even to directories.
-            let file = entry.metadata()?;
-            if file.is_dir() {
-                dirs.push(format!("{key}/"));
-            } else if file.is_file() && (is_image(&key) || is_video(&key)) {
-                let mut meta = MetadataBuilder::file(file.len());
-                meta.last_modified(file.modified()?.try_into()?);
-                files.insert(key, meta.build());
-            }
-        }
-    }
-    Ok(files)
+fn media_key(dir: &str, stem: &str, ext: &str) -> String {
+    format!("{dir}/{}/{stem}.{ext}", &stem[..2])
+}
+
+pub fn original_key(stem: &str, name: &str) -> String {
+    media_key("originals", stem, &extension(name))
 }
 
 impl Source {
     pub async fn open(cfg: &Config, config: Storage) -> anyhow::Result<Self> {
-        let (op, local) = match config.driver {
+        let (op, incoming, local) = match config.driver {
             Driver::Local => {
                 check_path(&cfg.photos, &config.prefix).await?;
                 let root = cfg.photos.join(&config.prefix);
                 let path = root.to_str().context("KURA_PHOTOS must be UTF-8")?;
                 if fs::try_exists(&root).await? {
-                    check_path(&root, ".kura-tmp").await?;
+                    check_path(&root, UPLOADS).await?;
                 }
-                let atomic = root.join(".kura-tmp");
+                let atomic = root.join(UPLOADS);
                 let builder = services::Fs::default()
                     .root(path)
                     .atomic_write_dir(atomic.to_str().unwrap());
-                (Operator::new(builder)?, Some(cfg.photos.clone()))
+                // An incoming key is already private, unique and tracked in
+                // SQLite. Write it directly so a disconnect cannot leave an
+                // untracked atomic-write temporary file behind.
+                let incoming = Operator::new(services::Fs::default().root(path))?;
+                (Operator::new(builder)?, incoming, Some(cfg.photos.clone()))
             }
             Driver::S3 => {
                 let mut builder = services::S3::default()
@@ -235,7 +219,8 @@ impl Source {
                 if config.virtual_host {
                     builder = builder.enable_virtual_host_style();
                 }
-                (Operator::new(builder)?, None)
+                let op = Operator::new(builder)?;
+                (op.clone(), op, None)
             }
         };
         // Scope indexes to a physical library. Credential rotations keep the same IDs.
@@ -248,6 +233,7 @@ impl Source {
         let id = hex::encode(Sha256::digest(serde_json::to_vec(&identity)?));
         Ok(Self {
             op,
+            incoming,
             id,
             config,
             local,
@@ -255,13 +241,17 @@ impl Source {
     }
 
     pub async fn test(&self) -> anyhow::Result<()> {
-        self.check_local("").await?;
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut list = self.op.lister_with("").limit(1).await?;
-            list.try_next().await?;
-            Ok::<_, opendal::Error>(())
-        })
+        let key = format!("{UPLOADS}/{}-test", crate::id());
+        self.guard(&key).await?;
+        let timeout = Duration::from_secs(10);
+        tokio::time::timeout(
+            timeout,
+            self.op.write_with(&key, "Kura").if_not_exists(true),
+        )
         .await??;
+        let result = tokio::time::timeout(timeout, self.op.read(&key)).await;
+        tokio::time::timeout(timeout, self.op.delete(&key)).await??;
+        ensure!(result??.to_bytes() == "Kura", "Storage check failed");
         Ok(())
     }
 
@@ -270,7 +260,7 @@ impl Source {
         self.check_local(key).await
     }
 
-    // A directory in a mounted library can change between scans. Always start
+    // A directory in a mounted library can change between operations. Always start
     // from the configured root, including when the selected prefix is replaced.
     async fn check_local(&self, key: &str) -> anyhow::Result<()> {
         if let Some(root) = &self.local {
@@ -281,29 +271,6 @@ impl Source {
             }
         }
         Ok(())
-    }
-
-    pub async fn inventory(&self) -> anyhow::Result<BTreeMap<String, Metadata>> {
-        if let Some(root) = &self.local {
-            let root = root.clone();
-            let prefix = PathBuf::from(&self.config.prefix);
-            return tokio::task::spawn_blocking(move || local_inventory(&root, &prefix)).await?;
-        }
-        let mut files = BTreeMap::new();
-        let mut list = self.op.lister_with("").recursive(true).await?;
-        while let Some(item) = list.try_next().await? {
-            let key = item.path();
-            if item.metadata().is_dir() || !safe_key(key) || !(is_image(key) || is_video(key)) {
-                continue;
-            }
-            let meta = if item.metadata().last_modified().is_none() {
-                self.op.stat(key).await?
-            } else {
-                item.metadata().clone()
-            };
-            files.insert(key.to_string(), meta);
-        }
-        Ok(files)
     }
 
     pub fn local_path(&self, key: &str) -> Option<PathBuf> {
@@ -326,13 +293,6 @@ impl Source {
         Ok(())
     }
 
-    // Internal keys are outside the user namespace (safe_key rejects every
-    // dot-prefixed path component). Local symlink checks still apply.
-    async fn internal(&self, key: String) -> anyhow::Result<String> {
-        self.check_local(&key).await?;
-        Ok(key)
-    }
-
     pub async fn derivative_key(&self, revision: &str, file: &str) -> anyhow::Result<String> {
         ensure!(valid_id(revision), "Invalid revision");
         let dir = match file {
@@ -340,7 +300,9 @@ impl Source {
             "og.jpg" => "previews",
             _ => anyhow::bail!("Invalid derivative"),
         };
-        self.internal(format!(".kura/{dir}/{revision}.jpg")).await
+        let key = media_key(dir, revision, "jpg");
+        self.guard(&key).await?;
+        Ok(key)
     }
 
     pub async fn put_derivative(
@@ -350,7 +312,7 @@ impl Source {
         bytes: Vec<u8>,
     ) -> anyhow::Result<()> {
         let key = self.derivative_key(rev, file).await?;
-        self.check_local(".kura-tmp").await?;
+        self.check_local(UPLOADS).await?;
         self.op
             .write_with(&key, bytes)
             .content_type("image/jpeg")
@@ -361,7 +323,9 @@ impl Source {
 
     async fn incoming(&self, id: &str, idx: usize) -> anyhow::Result<String> {
         ensure!(valid_id(id), "Invalid upload id");
-        self.internal(format!(".kura/uploads/{id}-{idx}")).await
+        let key = format!("{UPLOADS}/{id}-{idx}");
+        self.guard(&key).await?;
+        Ok(key)
     }
 
     pub async fn upload_writer(
@@ -371,9 +335,8 @@ impl Source {
         name: &str,
     ) -> anyhow::Result<opendal::Writer> {
         let key = self.incoming(id, idx).await?;
-        self.check_local(".kura-tmp").await?;
         Ok(self
-            .op
+            .incoming
             .writer_with(&key)
             .content_type(mime(name))
             .if_not_exists(true)
@@ -386,24 +349,10 @@ impl Source {
         Ok(())
     }
 
-    // Pre-upgrade jobs can still have unfinished files in KURA_DATA/staging.
-    pub async fn resume_upload(
-        &self,
-        id: &str,
-        idx: usize,
-        name: &str,
-        path: &Path,
+    async fn transfer(
+        mut input: impl AsyncRead + Unpin,
+        mut writer: opendal::Writer,
     ) -> anyhow::Result<()> {
-        let key = self.incoming(id, idx).await?;
-        if self.op.exists(&key).await? {
-            return Ok(());
-        }
-        let writer = self.upload_writer(id, idx, name).await?;
-        Self::stream_file(path, writer).await
-    }
-
-    async fn stream_file(path: &Path, mut writer: opendal::Writer) -> anyhow::Result<()> {
-        let mut input = fs::File::open(path).await?;
         let result = async {
             loop {
                 let mut chunk = Vec::with_capacity(1024 * 1024);
@@ -422,6 +371,20 @@ impl Source {
         result
     }
 
+    pub async fn checksum(&self, key: &str) -> anyhow::Result<String> {
+        self.guard(key).await?;
+        Ok(hex::encode(self.digest(key).await?))
+    }
+
+    pub async fn original_stamp(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.guard(key).await?;
+        match self.op.stat(key).await {
+            Ok(meta) => Ok(Some(stamp(&meta))),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn digest(&self, key: &str) -> anyhow::Result<sha2::digest::Output<Sha256>> {
         let mut stream = self.op.reader(key).await?.into_bytes_stream(..).await?;
         let mut hasher = Sha256::new();
@@ -437,6 +400,10 @@ impl Source {
         self.guard(key).await?;
         let incoming = self.incoming(id, idx).await?;
         if is_video(key) {
+            ensure!(
+                self.op.stat(&incoming).await?.content_length() >= 32,
+                "Invalid companion video"
+            );
             let head = self.op.read_with(&incoming).range(0..32).await?.to_bytes();
             ensure!(
                 crate::processor::video_header(&head),
@@ -464,35 +431,40 @@ impl Source {
             let dest = root.join(key);
             fs::create_dir_all(dest.parent().unwrap()).await?;
             // Atomically publish without overwriting a concurrent writer.
-            let path = root.join(incoming);
-            if let Err(e) = fs::hard_link(&path, dest).await {
-                // Some mounted filesystems don't support hard links. Use the
-                // backend's staged no-clobber writer on those mounts.
-                if !matches!(
-                    e.kind(),
-                    std::io::ErrorKind::PermissionDenied
-                        | std::io::ErrorKind::Unsupported
-                        | std::io::ErrorKind::CrossesDevices
-                ) {
-                    return Err(e.into());
-                }
-                self.check_local(".kura-tmp").await?;
-                let writer = self
-                    .op
-                    .writer_with(key)
-                    .if_not_exists(true)
-                    .content_type(mime(key))
-                    .await?;
-                Self::stream_file(&path, writer).await?;
+            match fs::hard_link(root.join(&incoming), dest).await {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::Unsupported
+                            | std::io::ErrorKind::CrossesDevices
+                    ) => {}
+                Err(e) => return Err(e.into()),
             }
-        } else {
+        } else if self.op.info().capability().copy_with_if_not_exists() {
             // Keep the transfer inside the bucket, including for large objects.
             self.op
                 .copy_with(&incoming, key)
                 .if_not_exists(true)
                 .await?;
+            return Ok(());
         }
-        Ok(())
+        // Backends without conditional copy and mounts without hard links
+        // can still commit through OpenDAL's conditional writer.
+        let stream = self
+            .op
+            .reader(&incoming)
+            .await?
+            .into_bytes_stream(..)
+            .await?;
+        let writer = self
+            .op
+            .writer_with(key)
+            .if_not_exists(true)
+            .content_type(mime(key))
+            .await?;
+        Self::transfer(StreamReader::new(stream), writer).await
     }
 }
 
@@ -532,8 +504,36 @@ pub async fn digest_file(path: &Path) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::stamp;
+    use super::{Source, UPLOADS, original_key, stamp};
     use opendal::MetadataBuilder;
+
+    #[tokio::test]
+    async fn operator_without_conditional_copy_streams_without_clobbering() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = opendal::services::Fs::default()
+            .root(dir.path().to_str().unwrap())
+            .atomic_write_dir(dir.path().join(UPLOADS).to_str().unwrap());
+        let op = opendal::Operator::new(fs).unwrap();
+        let source = Source {
+            incoming: op.clone(),
+            op,
+            id: crate::id(),
+            config: Default::default(),
+            // Use only the operator, as a non-local service would.
+            local: None,
+        };
+        assert!(!source.op.info().capability().copy_with_if_not_exists());
+        let batch = crate::id();
+        let key = original_key(&crate::id(), "test.jpg");
+        let bytes = vec![7; 2 * 1024 * 1024 + 3];
+        for (i, contents) in [bytes.clone(), vec![8; 34]].into_iter().enumerate() {
+            let mut writer = source.upload_writer(&batch, i, "test.jpg").await.unwrap();
+            writer.write(contents).await.unwrap();
+            writer.close().await.unwrap();
+            assert_eq!(source.commit_upload(&batch, i, &key).await.is_ok(), i == 0);
+            assert_eq!(source.op.read(&key).await.unwrap().to_bytes(), bytes);
+        }
+    }
 
     #[test]
     fn compare_list_and_head_timestamps_without_losing_local_precision() {

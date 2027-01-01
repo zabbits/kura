@@ -32,13 +32,3 @@ const stamp = new Intl.DateTimeFormat(locale, {
   minute: '2-digit',
 })
 export const date = (d: string | number) => stamp.format(new Date(typeof d === 'number' ? d * 1000 : d))
-export function tags(input: string) {
-  return Array.from(
-    new Set(
-      input
-        .split(/[,，]/u)
-        .map(s => s.trim())
-        .filter(Boolean),
-    ),
-  )
-}

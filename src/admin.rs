@@ -43,6 +43,8 @@ struct Listing {
     #[sqlx(json)]
     #[serde(flatten)]
     photo: Photo,
+    #[serde(rename = "originalName")]
+    original_name: String,
     status: String,
     views: i64,
     reactions: i64,
@@ -58,10 +60,10 @@ struct Page {
 async fn photos(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Page>> {
     let source = app.snapshot.load().source.id.clone();
     let mut sql = QueryBuilder::<Sqlite>::new(
-        "SELECT json_patch(p.item,p.edits) AS photo,p.status,p.views,
+        "SELECT p.photo,p.original_name,p.status,p.views,
         coalesce((SELECT sum(count) FROM reactions WHERE photo_id=p.id),0) reactions,
         (SELECT count(*) FROM comments WHERE photo_id=p.id) comments
-        FROM photos p WHERE p.source=",
+        FROM library_photos p WHERE p.source=",
     );
     sql.push_bind(source)
         .push(" AND p.status=")
@@ -72,16 +74,16 @@ async fn photos(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<
         });
     if !q.search.trim().is_empty() {
         sql.push(
-            " AND instr(lower(p.key || ' ' ||
+            " AND instr(lower(p.original_name || ' ' ||
                coalesce(json_extract(p.edits,'$.title'),json_extract(p.item,'$.title')) || ' ' ||
                coalesce(json_extract(p.edits,'$.description'),json_extract(p.item,'$.description')) || ' ' ||
-               coalesce(json_extract(p.edits,'$.tags'),json_extract(p.item,'$.tags'))),lower(",
+               json_extract(p.photo,'$.tags')),lower(",
         )
         .push_bind(q.search.trim())
         .push("))>0");
     }
     if !q.tag.is_empty() {
-        sql.push(" AND EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(p.edits,'$.tags'),json_extract(p.item,'$.tags'))) WHERE value=")
+        sql.push(" AND EXISTS(SELECT 1 FROM photo_tags pt JOIN tags t ON t.id=pt.tag_id WHERE pt.photo_id=p.id AND t.name=")
             .push_bind(&q.tag)
             .push(")");
     }
@@ -102,10 +104,10 @@ async fn photos(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<
         }
     }
     sql.push(match q.sort.as_str() {
-        "taken" => " ORDER BY json_extract(p.item,'$.dateTaken') DESC,p.rowid DESC",
-        "views" => " ORDER BY p.views DESC,p.rowid DESC",
-        "name" => " ORDER BY p.key COLLATE NOCASE,p.rowid DESC",
-        _ => " ORDER BY p.created_at DESC,p.rowid DESC",
+        "taken" => " ORDER BY json_extract(p.item,'$.dateTaken') DESC,p.sequence DESC",
+        "views" => " ORDER BY p.views DESC,p.sequence DESC",
+        "name" => " ORDER BY p.original_name COLLATE NOCASE,p.sequence DESC",
+        _ => " ORDER BY p.created_at DESC,p.sequence DESC",
     });
     let limit = q.limit.unwrap_or(100).clamp(1, 250);
     sql.push(" LIMIT ")
@@ -146,6 +148,7 @@ async fn summary(State(app): State<App>) -> Result<Json<Value>> {
 struct Edits {
     title: String,
     description: String,
+    #[serde(skip_serializing)]
     tags: Vec<String>,
 }
 
@@ -155,25 +158,29 @@ async fn edit(
     Json(mut data): Json<Edits>,
 ) -> Result<StatusCode> {
     data.title = data.title.trim().to_owned();
-    if data.title.is_empty()
-        || data.title.len() > 1000
-        || data.description.len() > 10000
-        || !jobs::tags_ok(&data.tags)
-    {
+    if data.title.is_empty() || data.title.len() > 1000 || data.description.len() > 10000 {
         return Err(Error::input("invalid_form"));
     }
+    crate::tags::normalize(&mut data.tags)?;
     let mut writer = app.writer.lock().await;
     let source = app.snapshot.load().source.id.clone();
+    let mut tx = app.db.begin().await?;
     let changed = sqlx::query("UPDATE photos SET edits=? WHERE id=? AND source=?")
-        .bind(DbJson(data))
+        .bind(DbJson(&data))
         .bind(&id)
-        .bind(source)
-        .execute(&app.db)
+        .bind(&source)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
     if changed == 0 {
         return Err(Error::MISSING);
     }
+    sqlx::query("DELETE FROM photo_tags WHERE photo_id=?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    crate::tags::add(&mut tx, &source, std::slice::from_ref(&id), &data.tags).await?;
+    tx.commit().await?;
     writer.changed.insert(id);
     writer.flush(&app).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -200,10 +207,10 @@ struct Batch {
 }
 
 // Keep stale previews out of the gallery if files were moved or replaced
-// while unpublished. A subsequent sync will re-import the current originals.
+// while unpublished. A rebuild can check the registered files again.
 async fn stale_originals(app: &App, ids: &[String], source: Arc<Source>) -> Result<Vec<String>> {
     let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id,key,stamp,json_extract(item,'$.video.s3Key') FROM photos
+        "SELECT id,key,stamp,video FROM photos
          WHERE source=? AND status='removed' AND id IN (SELECT value FROM json_each(?))",
     )
     .bind(&source.id)
@@ -235,11 +242,13 @@ async fn stale_originals(app: &App, ids: &[String], source: Arc<Source>) -> Resu
 }
 
 async fn batch(State(app): State<App>, Json(body): Json<Batch>) -> Result<Json<Value>> {
-    let Batch { action, ids, tags } = body;
-    if ids.len() > 5000
-        || (ids.is_empty() && !matches!(action, Action::Rebuild))
-        || !jobs::tags_ok(&tags)
-    {
+    let Batch {
+        action,
+        ids,
+        mut tags,
+    } = body;
+    crate::tags::normalize(&mut tags)?;
+    if ids.len() > 5000 || (ids.is_empty() && !matches!(action, Action::Rebuild)) {
         return Err(Error::input("invalid_selection"));
     }
     let store = app.snapshot.load().source.clone();
@@ -280,41 +289,21 @@ async fn batch(State(app): State<App>, Json(body): Json<Batch>) -> Result<Json<V
             }
         }
         Action::AddTags | Action::RemoveTags => {
-            let mut items: Vec<(String, DbJson<Vec<String>>)> = sqlx::query_as(
-                "SELECT id,coalesce(json_extract(edits,'$.tags'),json_extract(item,'$.tags')) FROM photos
-                 WHERE source=? AND id IN (SELECT value FROM json_each(?))",
-            )
-            .bind(&source)
-            .bind(DbJson(&ids))
-            .fetch_all(&mut *tx)
-            .await?;
-            if items.len() != ids.len() {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM photos WHERE source=? AND id IN (SELECT value FROM json_each(?))",
+            ).bind(&source).bind(DbJson(&ids)).fetch_one(&mut *tx).await?;
+            if count != ids.len() as i64 {
                 return Err(Error::MISSING);
             }
-            for (_, DbJson(names)) in &mut items {
-                if matches!(action, Action::AddTags) {
-                    for tag in &tags {
-                        if !names.contains(tag) {
-                            names.push(tag.clone());
-                        }
-                    }
-                } else {
-                    names.retain(|t| !tags.contains(t));
-                }
-                if !jobs::tags_ok(names) {
-                    return Err(Error::input("bad_tags"));
-                }
-            }
-            // Bind bounded batches rather than sending a separate statement
-            // to the SQLite worker for every selected photo.
-            for chunk in items.chunks(128) {
+            if matches!(action, Action::AddTags) {
+                crate::tags::add(&mut tx, &source, &ids, &tags).await?;
+            } else {
                 sqlx::query(
-                    "UPDATE photos SET edits=json_set(edits,'$.tags',json_extract(u.value,'$[1]'))
-                     FROM json_each(?) u WHERE photos.id=json_extract(u.value,'$[0]')",
+                    "DELETE FROM photo_tags WHERE photo_id IN (SELECT value FROM json_each(?))
+                     AND tag_id IN (SELECT id FROM tags WHERE source=? AND name IN (SELECT value FROM json_each(?)))",
                 )
-                .bind(DbJson(chunk))
-                .execute(&mut *tx)
-                .await?;
+                .bind(DbJson(&ids)).bind(&source).bind(DbJson(&tags))
+                .execute(&mut *tx).await?;
             }
         }
         _ => unreachable!(),
@@ -322,7 +311,7 @@ async fn batch(State(app): State<App>, Json(body): Json<Batch>) -> Result<Json<V
     tx.commit().await?;
     writer.changed.extend(ids);
     writer.flush(&app).await?;
-    Ok(Json(json!({"ok":true,"needsSync":stale.len()})))
+    Ok(Json(json!({"ok":true,"needsRebuild":stale.len()})))
 }
 
 async fn settings(State(app): State<App>) -> Result<Json<Value>> {
@@ -330,7 +319,7 @@ async fn settings(State(app): State<App>) -> Result<Json<Value>> {
     let snap = app.snapshot.load();
     Ok(Json(json!({
         "site": snap.site, "storage": snap.source.config.for_browser(), "oidc": oidc,
-        "origin": app.cfg.origin, "localRoot": app.cfg.photos
+        "origin": app.cfg.origin, "sourceId": snap.source.id
     })))
 }
 
@@ -379,6 +368,7 @@ pub fn routes(app: &App) -> Router<App> {
     Router::new()
         .merge(jobs::routes(app.cfg.max_bytes))
         .merge(crate::social::admin_routes())
+        .merge(crate::tags::routes())
         .route("/summary", get(summary))
         .route("/photos", get(photos))
         .route("/photos/{id}", patch(edit))

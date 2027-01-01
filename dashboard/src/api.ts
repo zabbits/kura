@@ -3,13 +3,13 @@ import { useEffect, useState } from 'react'
 import { create } from 'zustand'
 
 import { errorText, t } from './i18n'
-import type { Job, Session, Settings, Summary } from './types'
+import type { Job, Session, Settings, Summary, Tag } from './types'
 
 export const client = new QueryClient({ defaultOptions: { queries: { staleTime: 30000, retry: 1 } } })
 export function invalidate(key: string) {
   // A background refetch would briefly render thumbnails or comments from
   // the previous library when navigating back from Storage.
-  if (key === 'photos' || key === 'comments') {
+  if (key === 'photos' || key === 'comments' || key === 'tags') {
     client.removeQueries({ queryKey: [key], type: 'inactive' })
   }
   return client.invalidateQueries({ queryKey: [key] })
@@ -31,12 +31,20 @@ export function requireAuth() {
   client.clear()
   window.location.reload()
 }
-export async function api<T = void>(path: string, method = 'GET', data?: unknown): Promise<T> {
+export class ApiError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+export async function api<T = void>(path: string, method = 'GET', data?: unknown, signal?: AbortSignal): Promise<T> {
   const endpoint = path.startsWith('/') ? path : `/api/admin/${path}`
   let response: Response
   try {
     response = await fetch(endpoint, {
       method,
+      signal,
       headers: data === undefined ? {} : { 'Content-Type': 'application/json' },
       body: data === undefined ? undefined : JSON.stringify(data),
     })
@@ -49,7 +57,7 @@ export async function api<T = void>(path: string, method = 'GET', data?: unknown
   }
   if (!response.ok) {
     const detail = await response.json().catch(() => null)
-    throw new Error(errorText(detail?.error || 'internal'))
+    throw new ApiError(response.status, errorText(detail?.error || 'internal'))
   }
   return response.status === 204 ? (undefined as T) : ((await response.json()) as T)
 }
@@ -57,14 +65,31 @@ export async function startOidc(options: { setup?: Record<string, FormDataEntryV
   const { url } = await api<{ url: string }>('oidc', 'POST', options)
   window.location.assign(url)
 }
+// A failed refresh must leave the dashboard (including its upload queue)
+// mounted. Retry even if the server recovers without a new event.
+function useDashboardData<T>(path: string) {
+  const query = useQuery({
+    queryKey: [path],
+    queryFn: () => api<T>(path),
+    refetchOnReconnect: 'always',
+    refetchInterval: q => q.state.status === 'error' && q.state.data !== undefined ? 10000 : false,
+  })
+  useEffect(() => {
+    if (query.isRefetchError) notify(t('common.refreshFailed'), true)
+  }, [query.isRefetchError])
+  return query
+}
 export function useSession() {
-  return useQuery({ queryKey: ['session'], queryFn: () => api<Session>('session') })
+  return useDashboardData<Session>('session')
 }
 export function useSettings() {
-  return useQuery({ queryKey: ['settings'], queryFn: () => api<Settings>('settings') })
+  return useDashboardData<Settings>('settings')
 }
 export function useSummary() {
-  return useQuery({ queryKey: ['summary'], queryFn: () => api<Summary>('summary') })
+  return useDashboardData<Summary>('summary')
+}
+export function useTags() {
+  return useQuery({ queryKey: ['tags'], queryFn: () => api<Tag[]>('tags') })
 }
 export function useJobs() {
   return useQuery({
@@ -88,11 +113,14 @@ export function update(domain = 'all') {
   if (['library', 'comments', 'all'].includes(domain)) {
     keys.push('summary', 'comments')
   }
+  if (['library', 'tags', 'settings', 'all'].includes(domain)) {
+    keys.push('tags')
+  }
   if (['settings', 'oidc', 'all'].includes(domain)) {
     keys.push('settings')
   }
   if (['jobs', 'all'].includes(domain)) {
-    keys.push('jobs')
+    keys.push('jobs', 'uploads', 'job-files')
   }
   return Promise.all(keys.map(invalidate))
 }
@@ -104,12 +132,30 @@ export function useEvents() {
       setOnline(true)
       update()
     }
-    stream.onmessage = event => update(event.data)
+    // Many photos can finish in the same frame. Refresh each affected
+    // view once per interval, even during a continuous stream of events.
+    const pending = new Set<string>()
+    let timer: number | undefined
+    stream.onmessage = (event) => {
+      if (event.data !== 'jobs' && event.data !== 'library') {
+        void update(event.data)
+        return
+      }
+      pending.add(event.data)
+      timer ??= window.setTimeout(() => {
+        for (const domain of pending) void update(domain)
+        pending.clear()
+        timer = undefined
+      }, 200)
+    }
     stream.onerror = () => {
       setOnline(false)
       void invalidate('session')
     }
-    return () => stream.close()
+    return () => {
+      window.clearTimeout(timer)
+      stream.close()
+    }
   }, [])
   return online
 }

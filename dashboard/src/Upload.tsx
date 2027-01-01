@@ -2,21 +2,23 @@ import { queryOptions, useQueries } from '@tanstack/react-query'
 import type { FormEvent } from 'react'
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 
-import { api, notify, report, requireAuth, update, useJobs } from './api'
+import { api, ApiError, notify, report, update } from './api'
 import { bytes, errorText, t } from './i18n'
 import type { IconName } from './icons'
 import type { UploadPhoto } from './multipart'
-import { baseName, photoProgress, uploadBody, video } from './multipart'
+import { groupPhotos, UploadQueue, video } from './multipart'
+import type { TagSelection } from './Tags'
+import { selectedTags, TagField } from './Tags'
 import type { Job, JobFile } from './types'
-import { Button, Field, Modal, SymbolIcon, Tool } from './ui'
+import { Button, Modal, SymbolIcon, Tool } from './ui'
 
 const formats = '.jpg,.jpeg,.png,.webp,.avif,.heic,.heif,.hif,.tiff,.tif,.gif,.bmp,.mov,.mp4'
 
-function validate(files: File[], limit: number) {
+function validate(files: File[], limit: number, photos?: UploadPhoto[]) {
   if (files.some(f => !f.size || f.size > limit)) {
     return t('error.file_too_large')
   }
-  if (files.length > 200 || files.reduce((n, f) => n + f.size, 0) > limit * 8) {
+  if (files.length > 200) {
     return t('upload.maxBatch')
   }
   if (
@@ -24,12 +26,10 @@ function validate(files: File[], limit: number) {
       f =>
         f.name.startsWith('.') || !formats.split(',').includes(f.name.slice(f.name.lastIndexOf('.')).toLowerCase()),
     )
-    || new Set(files.map(f => f.name)).size !== files.length
   ) {
     return t('error.bad_filename')
   }
-  const photos = new Set(files.filter(f => !video(f.name)).map(f => baseName(f.name)))
-  if (files.some(f => video(f.name) && !photos.delete(baseName(f.name)))) {
+  if (!photos) {
     return t('error.unpaired_video')
   }
   return ''
@@ -135,23 +135,25 @@ function Preview({ file, limit }: { file: File, limit: number }) {
   )
 }
 
-export type UploadDraft = { files: File[], folder?: string, tags?: string }
+export type UploadDraft = { files: File[], tags?: string[], replace?: { id: string, index: number } }
 
 type DialogProps = {
   initial: UploadDraft
   limit: number
   close: () => void
-  start: (files: File[], values: FormData) => void
+  start: (photos: UploadPhoto[], tags: string[]) => void
 }
 
 // Progress events from earlier uploads shouldn't revalidate or redraw the next batch.
 const UploadDialog = memo(function UploadDialog({ initial, limit, close, start }: DialogProps) {
   const [entries, setEntries] = useState(() => initial.files.map((file, id) => ({ file, id })))
+  const [selection, setSelection] = useState<TagSelection>({ tags: initial.tags ?? [], tagInput: '' })
   const nextIdRef = useRef(initial.files.length)
   const files = entries.map(entry => entry.file)
   const [highlight, setHighlight] = useState(false)
   const pickerRef = useRef<HTMLInputElement>(null)
-  const problem = validate(files, limit)
+  const photos = groupPhotos(files)
+  const problem = validate(files, limit, photos)
   function add(incoming: FileList | null) {
     if (!incoming) {
       return
@@ -161,8 +163,8 @@ const UploadDialog = memo(function UploadDialog({ initial, limit, close, start }
   }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!problem && files.length) {
-      start(files, new FormData(event.currentTarget))
+    if (!problem && photos?.length) {
+      start(photos, selectedTags(selection))
     }
   }
   return (
@@ -229,14 +231,7 @@ const UploadDialog = memo(function UploadDialog({ initial, limit, close, start }
           </div>
         )}
         <p className="help">{t('upload.pair')}</p>
-        <div className="pair">
-          <Field label={t('upload.folder')}>
-            <input name="folder" placeholder={t('upload.folderHint')} defaultValue={initial.folder} />
-          </Field>
-          <Field label={t('photo.tags')}>
-            <input name="tags" placeholder={t('photo.tagsHint')} defaultValue={initial.tags} />
-          </Field>
-        </div>
+        <TagField value={selection} change={setSelection} />
         <div className="tip">
           <SymbolIcon name="information" size={16} />
           {t('upload.warning')}
@@ -259,252 +254,204 @@ const UploadDialog = memo(function UploadDialog({ initial, limit, close, start }
   )
 })
 
-type RequestState = {
-  draft: UploadDraft
-  xhr: XMLHttpRequest
-  sent: number
-  error?: string
+type Item = {
+  index: number
+  name: string
+  live: boolean
+  size: number
+  // Release both File objects as soon as the server accepts the photo.
+  request?: { photo: UploadPhoto, percent?: number, error?: string, edit?: boolean }
 }
 
-type Transfer = {
-  id: number
-  photos: UploadPhoto[]
-  size: number
-} & ({ request: RequestState, job?: never } | { job: string, request?: never })
+type Selection = { id: string, source: string, tags: string[] }
+type Batch = { selection: Selection, items: Item[] }
 
 type ServerPhoto = {
-  state: JobFile['state']
+  state: JobFile['state'] | 'publishing'
   phase?: 'upload' | 'process'
+  addedTags?: number
   jobId?: string
   error?: string | null
 }
 type UploadStatus = {
   state: Job['state']
-  // Completed photos are omitted. File indices survive Live Photo pairing and retries.
+  discarded: number[]
   pending: Record<number, ServerPhoto>
-}
-const completed: UploadStatus = { state: 'done', pending: {} }
-type ListedState = Job['state'] | 'missing' | undefined
-
-function batchState(jobs: Job[] | undefined, upload: string | undefined, error: Error | null): ListedState {
-  if (!upload || !jobs || error) return undefined
-  const batch = jobs.filter(job => job.id === upload || job.uploadId === upload)
-  for (const state of ['running', 'queued', 'failed'] as const) {
-    if (batch.some(job => job.state === state)) return state
-  }
-  // Never infer completion or dismissal from a truncated activity list.
-  if (jobs.length >= 100) return undefined
-  // A completed upload hands off all its files atomically. Discarding a
-  // failed task on either side must not turn the whole batch into a success.
-  const parent = batch.find(job => job.kind === 'upload')
-  if (!parent) return 'missing'
-  const processed = batch.reduce((sum, job) => sum + (job.kind === 'process' ? job.total : 0), 0)
-  return parent.hasFiles && processed !== parent.total ? 'missing' : 'done'
+  results: Record<number, ServerPhoto>
+  duplicates: number
+  addedTags: number
 }
 
-function statusQuery({ id, job }: Transfer, listed: ListedState) {
+function uploadStatus(id: string) {
+  return api<UploadStatus>(`uploads/${id}`, 'GET', undefined, AbortSignal.timeout(10000))
+}
+
+function missing(status: UploadStatus, index: number) {
+  return !status.pending[index] && !status.results[index] && !status.discarded.includes(index)
+}
+
+// Only one status query per selection, including selections larger than
+// Activity's history limit. An earlier response may predate later uploads.
+function statusQuery({ selection: { id }, items }: Batch) {
+  const accepted = items.filter(item => !item.request).map(item => item.index)
+  const incomplete = (status?: UploadStatus) => !status || accepted.some(index => missing(status, index))
   return queryOptions({
-    queryKey: ['uploads', job ?? id],
-    // The jobs feed already tells us when a waiting or failed batch starts.
-    // Only poll the worker for individual stages while that batch is active.
-    enabled: ({ state: { data } }) => !!job && listed !== 'missing' && listed !== 'done' && data?.state !== 'done'
-      && (!data || data.state === 'running' || data.state !== listed),
-    queryFn: () => api<UploadStatus>(`uploads/${job}`),
+    queryKey: ['uploads', id],
+    enabled: ({ state }) => accepted.length > 0 && (state.data?.state !== 'done' || incomplete(state.data)),
+    queryFn: async () => {
+      const status = await uploadStatus(id)
+      // Only remove missing rows which were already accepted when this
+      // query began. An explicitly dismissed upload disappears from history.
+      for (const index of accepted) {
+        if (missing(status, index)) status.discarded.push(index)
+      }
+      return status
+    },
     gcTime: 0,
     staleTime: 0,
     refetchInterval: ({ state }) => {
-      if (state.data?.state === 'running') {
-        return 600
-      }
-      // A long queue may extend beyond the most recent 100 jobs.
-      return state.data?.state === 'queued' ? 2000 : false
+      if (state.error) return state.error instanceof ApiError && state.error.status === 404 ? false : 3000
+      if (!state.data || incomplete(state.data) || state.data.state === 'running') return 600
+      return state.data.state === 'queued' ? 2000 : false
     },
   })
 }
 
-type PhotoProgress = {
+type PhotoProgress = Omit<ServerPhoto, 'state'> & {
   state: 'waiting' | 'uploading' | 'sent' | ServerPhoto['state']
-  phase?: ServerPhoto['phase']
   percent?: number
-  error?: string | null
 }
-function progressFor(photo: UploadPhoto, request?: RequestState, status?: UploadStatus): PhotoProgress {
-  if (request?.error) {
-    return { state: 'failed' }
-  }
-  if (request) {
-    const { started, percent } = photoProgress(photo, request.sent)
-    return { state: !started ? 'waiting' : percent < 100 ? 'uploading' : 'sent', percent }
-  }
-  return status ? status.pending[photo.index] ?? { state: 'done' } : { state: 'sent', percent: 100 }
+
+function progressFor({ request, index }: Item, status?: UploadStatus): PhotoProgress {
+  if (!request) return status?.pending[index] ?? status?.results[index] ?? { state: 'queued', phase: 'upload' }
+  if (request.error) return { state: 'failed', error: request.error }
+  const { percent } = request
+  return { state: percent === undefined ? 'waiting' : percent < 100 ? 'uploading' : 'sent', percent: percent ?? 0 }
 }
 
 const priority = {
-  processing: 0, saving: 0, uploading: 0, storing: 0,
-  failed: 1, waiting: 2, queued: 2, sent: 3, stored: 3, done: 4,
+  processing: 0, saving: 0, publishing: 0, uploading: 0, storing: 0,
+  failed: 1, waiting: 2, queued: 2, sent: 3, stored: 3, duplicate: 4, done: 4,
 }
 const stageIcons: Partial<Record<PhotoProgress['state'], IconName>> = {
+  sent: 'loading',
   queued: 'sandglass',
   storing: 'storage',
   stored: 'check',
   processing: 'loading',
   saving: 'save',
+  publishing: 'loading',
   done: 'check-circle',
+  duplicate: 'check',
   failed: 'alert',
 }
 
-function progressLabel(state: PhotoProgress['state'], phase?: ServerPhoto['phase']) {
+function progressLabel(state: PhotoProgress['state'], phase?: ServerPhoto['phase'], addedTags?: number) {
+  if (state === 'duplicate' && addedTags) return t('upload.merged', addedTags)
   if (state === 'failed') return t(phase === 'process' ? 'upload.processFailed' : 'upload.uploadFailed')
   if (state === 'queued' && phase === 'process') return t('upload.processQueued')
-  return state === 'done' || state === 'queued' ? t(`jobs.${state}`) : t(`upload.${state}`)
+  return t(`upload.${state}`)
 }
 
-// Most rows are unchanged between XHR progress events, even in a 200-file batch.
-const PhotoRow = memo(function PhotoRow({ photo, state, phase, percent, error }: PhotoProgress & { photo: UploadPhoto }) {
-  const icon = stageIcons[state]
-  const label = progressLabel(state, phase)
+type Actions = {
+  remove: (id: string, indices?: number[]) => void
+  stop: (id: string, item: Item) => void
+  retry: (selection: Selection, item: Item) => void
+}
+
+function Retry({ ids }: { ids: string[] }) {
+  const [busy, setBusy] = useState(false)
+  async function retryJobs() {
+    setBusy(true)
+    const errors: unknown[] = []
+    for (const id of new Set(ids)) {
+      try {
+        await api(`jobs/${id}/retry`, 'POST')
+      }
+      catch (error) {
+        errors.push(error)
+      }
+    }
+    if (errors.length === 1) report(errors[0])
+    if (errors.length > 1) notify(t('upload.retryErrors', errors.length), true)
+    void update('jobs')
+    setBusy(false)
+  }
+  if (ids.length === 1) {
+    return <Tool icon="refresh-2" label={t('common.retry')} busy={busy} onClick={() => void retryJobs()} />
+  }
   return (
-    <div className="transfer-photo" data-state={state} role="group" aria-label={photo.name} aria-description={label}>
+    <Button kind="quiet" icon="refresh-2" busy={busy} onClick={() => void retryJobs()}>
+      {t('upload.retryFailed')}
+    </Button>
+  )
+}
+
+type RowProps = PhotoProgress & Actions & { selection: Selection, item: Item }
+const PhotoRow = memo(function PhotoRow({ selection, item, state, phase, percent, error, addedTags, jobId, stop, retry, remove }: RowProps) {
+  const icon = stageIcons[state]
+  const label = progressLabel(state, phase, addedTags)
+  return (
+    <div className="transfer-photo" data-state={state} role="group" aria-label={item.name} aria-description={label}>
       <div className="line">
-        <SymbolIcon name={photo.companion ? 'live-photo' : 'pic'} size={16} />
-        <span className="transfer-name" title={photo.name}><bdi>{photo.name}</bdi></span>
+        <SymbolIcon name={item.live ? 'live-photo' : 'pic'} size={16} />
+        <span className="transfer-name" title={item.name}><bdi>{item.name}</bdi></span>
         <span className="transfer-stage">
           {icon && <SymbolIcon name={icon} size={14} />}
           {label}{state === 'uploading' && ` ${percent}%`}
         </span>
+        {(state === 'waiting' || state === 'uploading') && (
+          <Tool icon="close" label={t('upload.cancel')} onClick={() => stop(selection.id, item)} />
+        )}
+        {state === 'failed' && (jobId ? <Retry ids={[jobId]} /> : (
+          <>
+            <Tool icon="refresh-2" label={t('common.retry')} onClick={() => retry(selection, item)} />
+            <Tool icon="close" label={t('common.remove')} onClick={() => remove(selection.id, [item.index])} />
+          </>
+        ))}
       </div>
-      {percent !== undefined && <progress aria-label={photo.name} max={100} value={percent} />}
-      {error && <p className="error-text">{errorText(error)}</p>}
+      {percent !== undefined && <progress aria-label={item.name} max={100} value={percent} />}
+      {error && <p className="error-text" role="alert">{errorText(error)}</p>}
     </div>
   )
 })
 
-type TaskProps = {
-  tasks: Transfer[]
-  retry: (batch: UploadDraft) => void
-  remove: (id: number) => void
-}
-
-function TransferActions({ task, listed, status, autoHide, retry, remove, refresh }: Omit<TaskProps, 'tasks'> & {
-  task: Transfer
-  listed: ListedState
-  status?: UploadStatus
-  autoHide: boolean
-  refresh: () => void
+function BatchActions({ id, discarded, complete, autoHide, duplicate, remove }: Pick<Actions, 'remove'> & {
+  id: string, discarded?: number[], complete: boolean, autoHide: boolean, duplicate: boolean
 }) {
-  const [busy, setBusy] = useState(false)
-  const seen = useRef(false)
-  const { id, request, job } = task
   useEffect(() => {
-    // An accepted upload may arrive before the next jobs refresh. Only drop a
-    // missing job after it was listed (discarded task or a library switch).
-    if (listed === 'missing' && seen.current) {
-      remove(id)
-      return
-    }
-    if (listed && listed !== 'missing') {
-      seen.current = true
-    }
-    if (!autoHide || status?.state !== 'done') {
-      return
-    }
-    const timer = window.setTimeout(() => remove(id), 2500)
+    if (discarded?.length) remove(id, discarded)
+  }, [id, discarded, remove])
+  useEffect(() => {
+    if (!autoHide || !complete) return
+    const timer = window.setTimeout(() => remove(id), duplicate ? 6500 : 3000)
     return () => window.clearTimeout(timer)
-  }, [id, listed, status?.state, autoHide, remove])
-  async function retryJob() {
-    setBusy(true)
-    try {
-      const failed = Object.values(status?.pending ?? {}).filter(file => file.state === 'failed')
-      const ids = new Set(failed.map(file => file.jobId ?? job))
-      if (!ids.size) ids.add(job)
-      await Promise.all([...ids].map(id => api(`jobs/${id}/retry`, 'POST')))
-      // A fast retry can fail again before the next jobs refresh.
-      refresh()
-    }
-    catch (e) {
-      report(e)
-    }
-    finally {
-      update('jobs')
-      setBusy(false)
-    }
-  }
-  if (request && !request.error) {
-    return (
-      <Button kind="quiet" onClick={() => request.xhr.abort()}>
-        {t('upload.cancel')}
-      </Button>
-    )
-  }
-  return (
-    <>
-      {(request?.error || status?.state === 'failed') && (
-        <Button kind="quiet" busy={busy} icon="refresh-2" onClick={() => request ? retry(request.draft) : void retryJob()}>
-          {t('common.retry')}
-        </Button>
-      )}
-      <Tool label={t(request ? 'common.remove' : 'upload.hide')} icon="close" onClick={() => remove(id)} />
-    </>
-  )
+  }, [id, complete, autoHide, duplicate, remove])
+  return <Tool label={t('upload.hide')} icon="close" onClick={() => remove(id)} />
 }
 
-function UploadTasks({ tasks, retry, remove }: TaskProps) {
+function UploadTasks({ tasks, ...actions }: { tasks: Batch[] } & Actions) {
   const [expanded, setExpanded] = useState(true)
-  const { data: jobs, error } = useJobs()
-  const states = tasks.map(task => batchState(jobs, task.job, error))
-  const results = useQueries({
-    queries: tasks.map((task, i) => statusQuery(task, states[i])),
-  })
-  const statuses = results.map((result, i) => states[i] === 'done' ? completed : result.data)
-  const sending = tasks.some(task => task.request && !task.request.error)
-  // Keep completed batches in the count until the other batches finish.
-  const processing = tasks.some((task, i) => {
-    const state = statuses[i]?.state
-    return task.job && !results[i].error && state !== 'done' && state !== 'failed'
-  })
+  const results = useQueries({ queries: tasks.map(statusQuery) })
   let total = 0
   let sent = 0
   let failed = 0
-  const batches = tasks.map((task, i) => {
+  let sending = false
+  let processing = false
+  const batches = tasks.map((batch, i) => {
     const result = results[i]
-    const status = statuses[i]
-    const rows = task.photos.map((photo) => {
-      const progress = progressFor(photo, task.request, status)
+    const status = result.data
+    const rows = batch.items.map((item) => {
+      const progress = progressFor(item, status)
       total++
-      // A photo can finish transferring long before the batch is accepted.
-      if (!task.request || progress.percent === 100) sent++
+      if (!item.request || progress.percent === 100) sent++
       if (progress.state === 'failed') failed++
-      return { photo, progress }
+      else if (item.request) sending = true
+      else if (progress.state !== 'done' && progress.state !== 'duplicate' && !result.error) processing = true
+      return { item, progress }
     })
-    // Keep current work in view even in a large batch, preserving selection order within each stage.
     rows.sort((a, b) => priority[a.progress.state] - priority[b.progress.state])
-    return (
-      <div className="transfer" key={task.id} data-complete={status?.state === 'done'}>
-        <div className="line transfer-heading">
-          <small>
-            {tasks.length > 1 && `${t(task.photos.length === 1 ? 'grid.totalOne' : 'grid.total', task.photos.length)} · `}
-            {bytes(task.size)}
-          </small>
-          <TransferActions
-            task={task}
-            listed={states[i]}
-            status={status}
-            autoHide={!sending && !processing}
-            retry={retry}
-            remove={remove}
-            refresh={result.refetch}
-          />
-        </div>
-        {task.request?.error && <p className="error-text" role="alert">{task.request.error}</p>}
-        {result.error && status?.state !== 'done' && (
-          <div className="line error-text" role="alert">
-            {result.error.message}
-            <Tool icon="refresh-2" label={t('common.retry')} onClick={() => void result.refetch()} />
-          </div>
-        )}
-        {rows.map(({ photo, progress }) => <PhotoRow key={photo.index} photo={photo} {...progress} />)}
-      </div>
-    )
+    return { batch, rows, result, status }
   })
   return (
     <section className="upload-tasks" aria-label={t('upload.tasks')}>
@@ -517,11 +464,55 @@ function UploadTasks({ tasks, retry, remove }: TaskProps) {
       >
         <SymbolIcon name={processing && !sending ? 'loading' : 'upload'} />
         <strong>{t('upload.tasks')}</strong>
-        <span className="spacer" title={t('upload.sent')}>{sent} / {total}</span>
+        <span className="spacer" title={t('upload.transferred')}>{sent} / {total}</span>
         {failed > 0 && <span className="red">{t('jobs.failedCount', failed)}</span>}
         <SymbolIcon name={expanded ? 'down' : 'up'} />
       </button>
-      <div className="transfer-list" hidden={!expanded}>{batches}</div>
+      <div className="transfer-list" hidden={!expanded}>
+        {batches.map(({ batch, rows, result, status }) => {
+          const complete = rows.every(({ progress }) => progress.state === 'done' || progress.state === 'duplicate')
+          const inFlight = batch.items.some(item => item.request && !item.request.error)
+          const missing = result.error instanceof ApiError && result.error.status === 404
+          const failures = rows.flatMap(({ progress }) =>
+            progress.state === 'failed' && progress.jobId ? [progress.jobId] : [])
+          return (
+            <div className="transfer" key={batch.selection.id} data-complete={complete}>
+              <div className="line transfer-heading">
+                <small>
+                  {t(rows.length === 1 ? 'grid.totalOne' : 'grid.total', rows.length)}
+                  {' · '}{bytes(batch.items.reduce((n, item) => n + item.size, 0))}
+                </small>
+                {failures.length > 1 && <Retry ids={failures} />}
+                {!inFlight && (
+                  <BatchActions
+                    id={batch.selection.id}
+                    complete={complete}
+                    autoHide={!sending && !processing}
+                    duplicate={!!status?.duplicates}
+                    discarded={missing ? batch.items.filter(item => !item.request).map(item => item.index) : status?.discarded}
+                    remove={actions.remove}
+                  />
+                )}
+              </div>
+              {rows.length > 1 && !!status?.duplicates && (
+                <p className="duplicate-summary" role="status">
+                  {t('upload.duplicates', status.duplicates)}
+                  {status.addedTags > 0 && ` · ${t('upload.addedTags', status.addedTags)}`}
+                </p>
+              )}
+              {result.error && !missing && (
+                <div className="line error-text" role="alert">
+                  {result.error.message}
+                  <Tool icon="refresh-2" label={t('common.retry')} onClick={() => void result.refetch()} />
+                </div>
+              )}
+              {rows.map(({ item, progress }) => (
+                <PhotoRow key={item.index} selection={batch.selection} item={item} {...actions} {...progress} />
+              ))}
+            </div>
+          )
+        })}
+      </div>
     </section>
   )
 }
@@ -529,58 +520,78 @@ function UploadTasks({ tasks, retry, remove }: TaskProps) {
 type UploadProps = {
   draft?: UploadDraft
   limit: number
+  source: string
   select: (draft?: UploadDraft) => void
 }
 
-export function Uploads({ draft, limit, select }: UploadProps) {
-  const [tasks, setTasks] = useState<Transfer[]>([])
-  const nextId = useRef(0)
+export function Uploads({ draft, limit, source, select }: UploadProps) {
+  const [tasks, setTasks] = useState<Batch[]>([])
+  const [queue] = useState(() => new UploadQueue())
+  useEffect(() => () => queue.clear(), [queue])
   const close = useCallback(() => select(), [select])
-  const remove = useCallback((id: number) => {
-    setTasks(current => current.filter(task => task.id !== id))
+  const remove = useCallback((id: string, indices?: number[]) => {
+    setTasks(current => current.flatMap((batch) => {
+      if (batch.selection.id !== id) return [batch]
+      const items = indices ? batch.items.filter(item => !indices.includes(item.index)) : []
+      return items.length ? [{ ...batch, items }] : []
+    }))
   }, [])
-  const start = useCallback((files: File[], values: FormData) => {
-    const folder = String(values.get('folder')).trim().replace(/^\/+|\/+$/g, '')
-    const batch = { files, folder, tags: String(values.get('tags')) }
-    const { body, photos } = uploadBody(files, folder, batch.tags)
-    const id = nextId.current++
-    const info = { id, photos, size: files.reduce((total, file) => total + file.size, 0) }
-    const xhr = new XMLHttpRequest()
-    const request = { draft: batch, xhr, sent: 0 }
-    function change(next: Transfer) {
-      setTasks(current => current.map(task => task.id === id ? next : task))
+  const stop = useCallback((id: string, item: Item) => {
+    if (item.request) queue.stop(item.request.photo)
+    remove(id, [item.index])
+  }, [queue, remove])
+  const send = useCallback(({ id, source, tags }: Selection, { index, request }: Item) => {
+    if (!request) return
+    const { photo } = request
+    function change(next: Item['request']) {
+      setTasks(current => current.map(batch => batch.selection.id !== id ? batch : {
+        ...batch,
+        items: batch.items.map(item => item.index === index ? { ...item, request: next } : item),
+      }))
     }
-    function fail(error: string) {
-      change({ ...info, request: { ...request, error } })
+    if (request.error) change({ photo })
+    queue.add(photo, {
+      batch: { id, source, index },
+      tags,
+      change: async (outcome) => {
+        if ('unconfirmed' in outcome) {
+          // A lost response can hide an accepted upload. Keep the File until
+          // this exact position is accounted for, even if its siblings finished.
+          const status = await uploadStatus(id).catch(() => undefined)
+          change(status && !missing(status, index) ? undefined : { photo, error: 'unconfirmed' })
+        }
+        else change('accepted' in outcome ? undefined : { photo, ...outcome })
+      },
+    })
+  }, [queue])
+  const retry = useCallback((selection: Selection, item: Item) => {
+    if (!item.request) return
+    if (item.request.edit) {
+      const { image, companion } = item.request.photo
+      select({
+        files: companion ? [image, companion] : [image],
+        tags: selection.tags,
+        replace: { id: selection.id, index: item.index },
+      })
     }
-    xhr.open('POST', '/api/admin/uploads')
-    xhr.responseType = 'json'
-    xhr.upload.onprogress = event => change({ ...info, request: { ...request, sent: event.loaded } })
-    xhr.onabort = () => remove(id)
-    xhr.onerror = () => fail(t('error.network'))
-    xhr.onload = () => {
-      if (xhr.status === 401) {
-        requireAuth()
-        return
-      }
-      if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.id) {
-        // Release the File objects once the server has the batch.
-        change({ ...info, job: xhr.response.id })
-        update('jobs')
-      }
-      else {
-        fail(xhr.status === 413 ? t('upload.maxBatch') : errorText(xhr.response?.error || 'internal'))
-      }
-    }
-    // Keep a failed batch until its replacement is submitted, even if the user cancels editing.
-    setTasks(current => [{ ...info, request }, ...current.filter(task => task.request?.draft !== draft)])
-    xhr.send(body)
+    else send(selection, item)
+  }, [select, send])
+  const start = useCallback((photos: UploadPhoto[], tags: string[]) => {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
+    const items = photos.map((photo, index) => ({
+      index, name: photo.image.name, live: !!photo.companion, request: { photo },
+      size: photo.image.size + (photo.companion?.size ?? 0),
+    }))
+    const selection = { id, source, tags }
+    if (draft?.replace) remove(draft.replace.id, [draft.replace.index])
+    setTasks(current => [{ selection, items }, ...current])
+    for (const item of items) send(selection, item)
     close()
-  }, [draft, close, remove])
+  }, [draft, source, close, remove, send])
   return (
     <>
       {draft && <UploadDialog initial={draft} limit={limit} close={close} start={start} />}
-      {tasks.length > 0 && <UploadTasks tasks={tasks} retry={select} remove={remove} />}
+      {tasks.length > 0 && <UploadTasks tasks={tasks} retry={retry} stop={stop} remove={remove} />}
     </>
   )
 }

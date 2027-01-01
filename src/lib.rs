@@ -16,6 +16,7 @@ mod processor;
 mod snapshot;
 mod social;
 mod storage;
+mod tags;
 
 use config::Config;
 use snapshot::Snapshot;

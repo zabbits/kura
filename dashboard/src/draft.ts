@@ -53,27 +53,40 @@ export function useSave() {
   return { busy, save }
 }
 
+function sameField(a: unknown, b: unknown) {
+  return a === b || (Array.isArray(a) && Array.isArray(b)
+    && a.length === b.length && a.every((item, i) => item === b[i]))
+}
+
 // Keep untouched fields live as server events refresh the underlying query.
 export function useEdits<T extends object>(source: T) {
   const [changes, setChanges] = useState<Partial<T>>({})
   const [original, setOriginal] = useState<Partial<T>>({})
   function edit<K extends keyof T>(key: K, value: T[K]) {
+    const fields: Partial<T> = {}
+    fields[key] = value
+    patch(fields)
+  }
+  function patch(fields: Partial<T>) {
     const next = { ...changes }
-    if (value === source[key]) {
-      delete next[key]
-    }
-    else {
-      if (!Object.hasOwn(changes, key)) {
-        setOriginal({ ...original, [key]: source[key] })
+    const before = { ...original }
+    for (const key of Object.keys(fields) as (keyof T)[]) {
+      if (sameField(fields[key], source[key])) {
+        delete next[key]
+        delete before[key]
       }
-      next[key] = value
+      else {
+        if (!Object.hasOwn(changes, key)) before[key] = source[key]
+        next[key] = fields[key]
+      }
     }
+    setOriginal(before)
     setChanges(next)
     markChanged(Object.keys(next).length > 0)
   }
   async function merge(latest = source) {
     const keys = Object.keys(changes) as (keyof T)[]
-    const conflict = keys.some(key => latest[key] !== original[key] && latest[key] !== changes[key])
+    const conflict = keys.some(key => !sameField(latest[key], original[key]) && !sameField(latest[key], changes[key]))
     if (conflict && !await confirmDraft('overwrite')) {
       return
     }
@@ -84,7 +97,7 @@ export function useEdits<T extends object>(source: T) {
     setOriginal({})
     markChanged(false)
   }
-  return { draft: { ...source, ...changes }, changed: Object.keys(changes).length > 0, edit, merge, reset }
+  return { draft: { ...source, ...changes }, changed: Object.keys(changes).length > 0, edit, patch, merge, reset }
 }
 
 export function hasDraft() {

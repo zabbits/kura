@@ -18,6 +18,21 @@ use tower::ServiceExt;
 
 const TOKEN: &str = "one-time-token-for-tests";
 const ORIGIN: &str = "http://localhost:8080";
+fn original_key(id: &str, ext: &str) -> String {
+    format!("originals/{}/{id}.{ext}", &id[..2])
+}
+
+fn derivative_key(dir: &str, rev: &str) -> String {
+    format!("{dir}/{}/{rev}.jpg", &rev[..2])
+}
+
+fn shard_file_count(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|shard| fs::read_dir(shard.unwrap().path()).unwrap().count())
+        .sum()
+}
+
 const STUDIO: &str = "/api/admin/";
 const TEMPLATE: &str = r#"<!doctype html><head><title>KURA_PAGE_TITLE</title>
 <script>/*KURA_CONFIG*/</script><script>window.__MANIFEST__=/*KURA_MANIFEST*/;</script></head>
@@ -150,8 +165,60 @@ impl Site {
         self.cookie = set.split(';').next().unwrap().to_owned();
     }
 
-    async fn upload(&self, folder: &str, files: &[(&str, &[u8])], expected: u16) -> Value {
-        let mut body=format!("--test\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\n{folder}\r\n--test\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\n[\"Color\"]\r\n").into_bytes();
+    async fn upload(&self, files: &[(&str, &[u8])], expected: u16) -> Value {
+        self.upload_tags(&["Color"], files, expected).await
+    }
+
+    async fn upload_tags(&self, tags: &[&str], files: &[(&str, &[u8])], expected: u16) -> Value {
+        self.submit(tags, files, None, expected).await
+    }
+
+    async fn slot(&self, batch: &str, index: usize, files: &[(&str, &[u8])]) -> Value {
+        let source = self.get("/api/admin/settings").await["sourceId"].clone();
+        let slot = json!({"id":batch,"index":index,"source":source});
+        self.submit(&["Color"], files, Some(slot), 202).await
+    }
+
+    async fn wait_for_batch(&self, batch: &str, success: bool) -> Value {
+        let status = format!("{STUDIO}uploads/{batch}");
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let state = self.get(&status).await;
+                if state["state"] == "done" || state["state"] == "failed" {
+                    assert_eq!(
+                        state["state"],
+                        if success { "done" } else { "failed" },
+                        "{state}"
+                    );
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Batch did not finish")
+    }
+
+    async fn submit(
+        &self,
+        tags: &[&str],
+        files: &[(&str, &[u8])],
+        batch: Option<Value>,
+        expected: u16,
+    ) -> Value {
+        let mut body = format!(
+            "--test\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\n{}\r\n",
+            json!(tags)
+        )
+        .into_bytes();
+        if let Some(batch) = batch {
+            body.extend_from_slice(
+                format!(
+                    "--test\r\nContent-Disposition: form-data; name=\"batch\"\r\n\r\n{batch}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
         for (name, bytes) in files {
             body.extend_from_slice(format!("--test\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
             body.extend_from_slice(bytes);
@@ -192,7 +259,10 @@ impl Site {
                 }
             }
             if success {
-                assert!(children > 0, "Missing processing job");
+                assert!(
+                    children > 0 || job["duplicates"] == job["total"],
+                    "Missing processing job"
+                );
             }
         }
         assert_eq!(
@@ -224,9 +294,48 @@ impl Site {
             .expect("Job did not finish")
     }
 
-    async fn sync(&self) -> Value {
-        let task = self.data("POST", "/api/admin/sync", Value::Null, 200).await;
+    async fn rebuild(&self) -> Value {
+        let task = self
+            .data(
+                "POST",
+                "/api/admin/photos/batch",
+                json!({"action":"rebuild","ids":[]}),
+                200,
+            )
+            .await;
         self.task(task, true).await
+    }
+
+    async fn job_path(&self, job: &Value, idx: usize, ext: &str) -> PathBuf {
+        let id = job["id"].as_str().unwrap();
+        let files = self.get(&format!("{STUDIO}jobs/{id}/files")).await;
+        let photo = files[idx]["photoId"].as_str().unwrap();
+        self.root
+            .path()
+            .join("photos")
+            .join(original_key(photo, ext))
+    }
+
+    async fn assert_media_keys(&self, id: &str, image_ext: &str, video: Option<(&str, &[u8])>) {
+        use sha2::{Digest, Sha256};
+        let db = kura::config::database(&self.root.path().join("data"))
+            .await
+            .unwrap();
+        let (key, companion, digest): (String, Option<String>, String) =
+            sqlx::query_as("SELECT key,video,video_checksum FROM photos WHERE id=?")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(key, original_key(id, image_ext));
+        assert_eq!(companion, video.map(|(ext, _)| original_key(id, ext)));
+        assert_eq!(
+            digest,
+            video
+                .map(|(_, bytes)| hex::encode(Sha256::digest(bytes)))
+                .unwrap_or_default()
+        );
+        db.close().await;
     }
 
     async fn batch(&self, action: &str, id: &str) -> Value {
@@ -638,7 +747,7 @@ async fn homepage_variants_follow_site_changes_and_publications() {
     assert!(home.contains("New &amp; bright"));
     assert!(home.contains(r#""useCloud":false"#));
     let bytes = image_bytes(site.root.path(), false);
-    let job = site.upload("", &[("bay.jpg", &bytes)], 202).await;
+    let job = site.upload(&[("bay.jpg", &bytes)], 202).await;
     site.task(job, true).await;
     let manifest = site.manifest().await;
     let id = manifest["data"][0]["id"].as_str().unwrap();
@@ -686,12 +795,9 @@ async fn publish_and_serve_afilmory_contract() {
     let mut site = Site::new().await;
     site.sign_in(true).await;
     let bytes = image_bytes(site.root.path(), true);
-    site.upload("../photos", &[("sample.jpg", &bytes)], 400)
-        .await;
-    site.upload("", &[("movie.mov", &bytes)], 400).await;
-    let created = site
-        .upload("Travel/城市", &[("spring.jpg", &bytes)], 202)
-        .await;
+    site.upload(&[("../photos/sample.jpg", &bytes)], 400).await;
+    site.upload(&[("movie.mov", &bytes)], 400).await;
+    let created = site.upload(&[("spring.jpg", &bytes)], 202).await;
     site.task(created, true).await;
     let manifest = site.manifest().await;
     assert_eq!(manifest["version"], "v10");
@@ -704,7 +810,8 @@ async fn publish_and_serve_afilmory_contract() {
     assert_eq!(p["dateTaken"], "2024-03-01T22:00:00Z");
     assert_eq!(p["location"]["latitude"], 22.5);
     assert_eq!(p["location"]["longitude"], 114.0);
-    assert!(p["tags"].as_array().unwrap().contains(&json!("城市")));
+    assert_eq!(p["tags"], json!(["Light", "Color"]));
+    assert_eq!(p["s3Key"], format!("{id}.jpg"));
     assert!(p["tags"].as_array().unwrap().contains(&json!("Color")));
     assert_eq!(p["keywords"][0], "Light");
     assert!(p["exif"].get("SourceFile").is_none());
@@ -732,17 +839,15 @@ async fn publish_and_serve_afilmory_contract() {
         let rev = url.split_once("?v=").unwrap().1;
         site.root
             .path()
-            .join(format!("photos/.kura/{dir}/{rev}.jpg"))
+            .join("photos")
+            .join(derivative_key(dir, rev))
     };
     let original_thumb = derivative("thumbnails", thumb);
     let original_card = derivative("previews", thumb);
     assert!(original_thumb.is_file() && original_card.is_file());
-    assert_eq!(
-        fs::read_dir(site.root.path().join("data/cache"))
-            .unwrap()
-            .count(),
-        0
-    );
+    for path in ["data/cache", "photos/.kura", "photos/.kura-tmp"] {
+        assert!(!site.root.path().join(path).exists());
+    }
     let (headers, preview) = site.request("GET", thumb, &[], vec![], 200).await;
     let resized = image::load_from_memory(&preview).unwrap();
     assert_eq!((resized.width(), resized.height()), (120, 224));
@@ -799,7 +904,6 @@ async fn publish_and_serve_afilmory_contract() {
     );
     assert!(!original_thumb.exists() && !original_card.exists());
     assert!(replacement.is_file() && card.is_file());
-    assert_eq!(site.sync().await["total"], 0);
     site.batch("remove", id).await;
     site.request("GET", source, &[], vec![], 404).await;
     site.request(
@@ -810,7 +914,6 @@ async fn publish_and_serve_afilmory_contract() {
         200,
     )
     .await;
-    assert_eq!(site.sync().await["total"], 0);
     assert_eq!(site.get("/api/admin/summary").await["removed"], 1);
     site.batch("restore", id).await;
     assert_eq!(site.manifest().await["data"][0]["id"], id);
@@ -821,7 +924,8 @@ async fn publish_and_serve_afilmory_contract() {
         !site
             .root
             .path()
-            .join("photos/Travel/城市/spring.jpg")
+            .join("photos")
+            .join(original_key(id, "jpg"))
             .exists()
     );
     assert!(site.manifest().await["data"].as_array().unwrap().is_empty());
@@ -832,7 +936,7 @@ async fn pagination_batch_edits_and_snapshot_reload_agree() {
     let mut site = Site::new().await;
     site.sign_in(true).await;
     let bytes = image_bytes(site.root.path(), true);
-    let job = site.upload("", &[("seed.jpg", &bytes)], 202).await;
+    let job = site.upload(&[("seed.jpg", &bytes)], 202).await;
     site.task(job, true).await;
 
     // Fill more than one SQL batch without decoding hundreds of identical
@@ -842,14 +946,16 @@ async fn pagination_batch_edits_and_snapshot_reload_agree() {
         .unwrap();
     sqlx::query(
         "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<130)
-         INSERT INTO photos(id,source,key,stamp,item,created_at,views)
-         SELECT printf('%032x',n),source,printf('image-%03d.jpg',n),stamp,
-            json_set(item,'$.id',printf('%032x',n),'$.s3Key',printf('image-%03d.jpg',n)),
-            created_at,n FROM photos CROSS JOIN seq WHERE key='seed.jpg'",
+         INSERT INTO photos(id,source,key,original_name,stamp,revision,item,created_at,views)
+         SELECT printf('%032x',n),source,printf('image-%03d.jpg',n),printf('image-%03d.jpg',n),stamp,printf('%032x',n),
+            json_set(item,'$.id',printf('%032x',n),'$.s3Key',printf('image-%03d.jpg',n),
+                     '$.digest',printf('%064x',n)),
+            created_at,n FROM photos CROSS JOIN seq WHERE original_name='seed.jpg'",
     )
     .execute(&db)
     .await
     .unwrap();
+    sqlx::query("INSERT INTO photo_tags(photo_id,tag_id) SELECT p.id,t.id FROM photos p JOIN tags t ON t.source=p.source AND t.name='Light' WHERE p.original_name!='seed.jpg'").execute(&db).await.unwrap();
     db.close().await;
     let reload = json!({"driver":"local"});
     site.data("PUT", "/api/admin/storage", reload.clone(), 204)
@@ -938,7 +1044,7 @@ async fn social_contract_and_moderation() {
     let mut site = Site::new().await;
     site.sign_in(true).await;
     let bytes = image_bytes(site.root.path(), false);
-    let created = site.upload("", &[("park.jpg", &bytes)], 202).await;
+    let created = site.upload(&[("park.jpg", &bytes)], 202).await;
     site.task(created, true).await;
     let manifest = site.manifest().await;
     let id = manifest["data"][0]["id"].as_str().unwrap();
@@ -1030,29 +1136,32 @@ async fn social_contract_and_moderation() {
 }
 
 #[tokio::test]
-async fn sync_tracks_changes_without_overwriting_and_isolates_libraries() {
+async fn rebuild_uses_only_registered_files_and_scopes_content_to_storage() {
     let mut site = Site::new().await;
     site.sign_in(true).await;
     let bytes = image_bytes(site.root.path(), false);
-    let path = site.root.path().join("photos/年/旅行");
+    let photos = site.root.path().join("photos");
+    let path = photos.join("年/旅行");
     fs::create_dir_all(&path).unwrap();
-    let original = path.join("2025-10-03_view.jpg");
-    fs::write(&original, &bytes).unwrap();
-    fs::write(path.join(".ignored.jpg"), &bytes).unwrap();
+    fs::write(path.join("view.jpg"), &bytes).unwrap();
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(site.root.path().join("photos"), path.join("loop")).unwrap();
-        std::os::unix::fs::symlink(
-            site.root.path().join("sample.jpg"),
-            path.join("outside.jpg"),
-        )
-        .unwrap();
-    }
-    assert_eq!(site.sync().await["done"], 1);
+    std::os::unix::fs::symlink(&photos, path.join("loop")).unwrap();
+    site.request("POST", "/api/admin/sync", &[], vec![], 404)
+        .await;
+    let settings = site.get("/api/admin/settings").await;
+    assert!(settings["site"].get("scanMinutes").is_none());
+    assert!(settings.get("localRoot").is_none());
+    assert_eq!(site.rebuild().await["total"], 0);
+    site.task(
+        site.upload(&[("2025-10-03_view.jpg", &bytes)], 202).await,
+        true,
+    )
+    .await;
     let manifest = site.manifest().await;
     let original_item = &manifest["data"][0];
     assert_eq!(original_item["dateTaken"], "2025-10-03T00:00:00Z");
     let id = original_item["id"].as_str().unwrap();
+    let original = photos.join(original_key(id, "jpg"));
     site.data(
         "PATCH",
         &format!("{STUDIO}photos/{id}"),
@@ -1060,38 +1169,16 @@ async fn sync_tracks_changes_without_overwriting_and_isolates_libraries() {
         204,
     )
     .await;
-    assert_eq!(site.sync().await["total"], 0);
     fs::remove_file(&original).unwrap();
-    site.sync().await;
+    site.task(site.batch("rebuild", id).await, false).await;
     assert_eq!(site.get("/api/admin/summary").await["missing"], 1);
     assert_eq!(site.manifest().await["data"], json!([]));
-    let changed = image_bytes(site.root.path(), true);
-    fs::write(&original, &changed).unwrap();
-    assert_eq!(site.sync().await["done"], 1);
+    fs::write(&original, &bytes).unwrap();
+    assert_eq!(site.rebuild().await["total"], 1);
     let p = &site.manifest().await["data"][0];
     assert_eq!(p["id"], id);
     assert_eq!(p["title"], "Manual title");
     assert_eq!(p["tags"], json!(["Edited"]));
-    assert_eq!(p["width"], 120);
-    let conflict = site
-        .upload("年/旅行", &[("2025-10-03_view.jpg", &bytes)], 202)
-        .await;
-    let failure = site.task(conflict, false).await;
-    assert!(
-        failure["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("duplicate")
-    );
-    assert_eq!(fs::read(&original).unwrap(), changed);
-    site.request(
-        "DELETE",
-        &format!("{STUDIO}jobs/{}", failure["id"].as_str().unwrap()),
-        &[],
-        vec![],
-        204,
-    )
-    .await;
     site.data(
         "PUT",
         "/api/admin/storage",
@@ -1108,16 +1195,19 @@ async fn sync_tracks_changes_without_overwriting_and_isolates_libraries() {
         404,
     )
     .await;
+    assert_eq!(site.get("/api/admin/tags").await, json!([]));
+    site.task(site.upload(&[("same.jpg", &bytes)], 202).await, true)
+        .await;
+    assert_ne!(site.manifest().await["data"][0]["id"], id);
     site.data("PUT", "/api/admin/storage", json!({"driver":"local"}), 204)
         .await;
     assert_eq!(site.manifest().await["data"][0]["id"], id);
-    let invalid = site
-        .upload("", &[("invalid.jpg", b"not a jpeg")], 202)
-        .await;
+    assert_eq!(site.get("/api/admin/summary").await["visible"], 1);
+    let invalid = site.upload(&[("invalid.jpg", b"not a jpeg")], 202).await;
     let failure = site.task(invalid, false).await;
     assert_eq!(failure["kind"], "process");
     assert_eq!(
-        fs::read(site.root.path().join("photos/invalid.jpg")).unwrap(),
+        fs::read(site.job_path(&failure, 0, "jpg").await).unwrap(),
         b"not a jpeg"
     );
     let retry = site
@@ -1132,34 +1222,230 @@ async fn sync_tracks_changes_without_overwriting_and_isolates_libraries() {
 }
 
 #[tokio::test]
-async fn sync_preserves_order_and_skips_failed_preparations() {
+async fn upload_accepts_one_photo_and_pins_each_position_to_its_content_and_source() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let batch = uuid::Uuid::new_v4().simple().to_string();
+    let source = site.get("/api/admin/settings").await["sourceId"].clone();
+    let slot = |index| json!({"id":batch,"source":source,"index":index});
+    let image = LIVE_PAIR[0].1;
+    for files in [
+        &[("a.png", image), ("b.png", image)][..],
+        &[("a.png", image), ("b.mov", QUICKTIME_HEADER)],
+        &[("a.mov", QUICKTIME_HEADER), ("a.mp4", QUICKTIME_HEADER)],
+        &[("a.mov", QUICKTIME_HEADER)],
+    ] {
+        site.upload(files, 400).await;
+    }
+    site.submit(&[], LIVE_PAIR, Some(slot(200)), 400).await;
+    assert_eq!(site.get("/api/admin/jobs").await, json!([]));
+
+    // Two submissions, one receipt. Also exercise a gap left by a cancellation.
+    let (first, repeated) = tokio::join!(
+        site.slot(&batch, 199, LIVE_PAIR),
+        site.slot(&batch, 199, LIVE_PAIR),
+    );
+    assert_eq!(first["id"], repeated["id"]);
+    let result = site.wait_for_batch(&batch, true).await;
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["results"]["199"]["state"], "done");
+    assert_eq!(result["duplicates"], 0);
+    site.submit(&[], &LIVE_PAIR[..1], Some(slot(199)), 409)
+        .await;
+    let jobs = site.get("/api/admin/jobs").await;
+    assert_eq!(jobs.as_array().unwrap().len(), 2);
+    assert_eq!(site.manifest().await["data"].as_array().unwrap().len(), 1);
+    site.data(
+        "PUT",
+        "/api/admin/storage",
+        json!({"driver":"local","prefix":"another"}),
+        204,
+    )
+    .await;
+    let conflict = site.submit(&[], LIVE_PAIR, Some(slot(0)), 409).await;
+    assert_eq!(conflict["error"], "source_changed");
+    assert_eq!(site.get("/api/admin/jobs").await, json!([]));
+    assert_eq!(site.manifest().await["data"], json!([]));
+}
+
+#[tokio::test]
+async fn batch_details_include_every_position_past_the_activity_limit() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let batch = uuid::Uuid::new_v4().simple().to_string();
+    let source = site.get("/api/admin/settings").await["sourceId"].clone();
+    for i in (0..105).rev() {
+        site.submit(
+            &["Travel"],
+            &LIVE_PAIR[..1],
+            Some(json!({"id":batch,"index":i,"source":source})),
+            202,
+        )
+        .await;
+    }
+    let status = site.wait_for_batch(&batch, true).await;
+    assert_eq!(status["total"], 105);
+    assert_eq!(status["results"].as_object().unwrap().len(), 105);
+    assert_eq!(status["duplicates"], 104);
+    let jobs = site.get("/api/admin/jobs").await;
+    assert_eq!(jobs.as_array().unwrap().len(), 2);
+    let upload = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["kind"] == "upload")
+        .unwrap();
+    assert_eq!(upload["total"], 105);
+    assert_eq!(upload["duplicates"], 104);
+    let details = site
+        .get(&format!(
+            "{STUDIO}jobs/{}/files",
+            upload["id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(details.as_array().unwrap().len(), 105);
+    assert_eq!(details[0]["idx"], 0);
+    assert_eq!(details[104]["idx"], 104);
+    assert_eq!(details[104]["state"], "done");
+    assert_eq!(
+        shard_file_count(&site.root.path().join("photos/originals")),
+        1
+    );
+}
+
+#[tokio::test]
+async fn interrupted_request_releases_both_the_completed_and_partial_parts() {
+    use futures_util::{StreamExt, stream};
+
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let mut first =
+        b"--test\r\nContent-Disposition: form-data; name=\"files\"; filename=\"a.mov\"\r\n\r\n"
+            .to_vec();
+    first.extend_from_slice(QUICKTIME_HEADER);
+    first.extend_from_slice(
+        b"\r\n--test\r\nContent-Disposition: form-data; name=\"files\"; filename=\"a.png\"\r\n\r\n",
+    );
+    let stream = stream::iter(std::iter::once(first).chain((0..24).map(|_| vec![42u8; 262144])))
+        .then(|part| async move {
+            tokio::time::sleep(Duration::from_millis(4)).await;
+            Ok::<_, std::io::Error>(part)
+        })
+        .chain(stream::pending());
+    let req = Request::post("/api/admin/uploads")
+        .header(header::COOKIE, &site.cookie)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+        .body(Body::from_stream(stream))
+        .unwrap();
+    let transfer = tokio::spawn(site.router.clone().oneshot(req));
+    let path = site.root.path().join("photos/uploads");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let sizes: Vec<_> = fs::read_dir(&path)
+                .unwrap()
+                .filter_map(|entry| entry.ok()?.metadata().ok().map(|meta| meta.len()))
+                .collect();
+            if sizes.len() == 2 && sizes.iter().any(|size| *size > 1048576) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Both parts should have started");
+    transfer.abort();
+    assert!(transfer.await.unwrap_err().is_cancelled());
+    let db = kura::config::database(&site.root.path().join("data"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM incoming_files")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            if rows == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("The interrupted request should release its staging entries");
+    assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+    assert_eq!(site.get("/api/admin/jobs").await, json!([]));
+}
+
+#[tokio::test]
+async fn reupload_repairs_a_failed_processors_missing_companion() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let root = site.root.path().join("photos");
+    fs::write(root.join("previews"), b"blocked").unwrap();
+    let first = site.task(site.upload(LIVE_PAIR, 202).await, false).await;
+    let image = site.job_path(&first, 0, "png").await;
+    let movie = site.job_path(&first, 0, "mov").await;
+    let original_time = fs::metadata(&image).unwrap().modified().unwrap();
+    fs::remove_file(root.join("previews")).unwrap();
+    fs::remove_file(&movie).unwrap();
+    let again = site.upload_tags(&["Blue"], LIVE_PAIR, 202).await;
+    let final_state = site
+        .wait_for_batch(again["id"].as_str().unwrap(), true)
+        .await;
+    assert_eq!(final_state["duplicates"], 1);
+    assert_eq!(fs::read(movie).unwrap(), QUICKTIME_HEADER);
+    assert_eq!(
+        fs::metadata(image).unwrap().modified().unwrap(),
+        original_time
+    );
+    assert_eq!(shard_file_count(&root.join("originals")), 2);
+    let manifest = site.manifest().await;
+    assert_eq!(manifest["data"].as_array().unwrap().len(), 1);
+    assert_eq!(manifest["data"][0]["tags"], json!(["Color", "Blue"]));
+    assert_eq!(
+        site.wait_for_job(first["id"].as_str().unwrap()).await["state"],
+        "done"
+    );
+}
+
+#[tokio::test]
+async fn processing_preserves_order_and_skips_failed_preparations() {
     let mut site = Site::new().await;
     site.sign_in(true).await;
     let bytes = image_bytes(site.root.path(), false);
-    let photos = site.root.path().join("photos");
-    fs::write(photos.join("2025-04-01_a.jpg"), &bytes).unwrap();
-    let broken = photos.join("2025-04-01_b.jpg");
-    fs::write(&broken, b"not a jpeg").unwrap();
-    fs::write(photos.join("2025-04-01_c.jpg"), &bytes).unwrap();
-    let job = site.data("POST", "/api/admin/sync", Value::Null, 200).await;
-    let failure = site.task(job, false).await;
-    assert_eq!(failure["done"], 3);
-    assert_eq!(failure["failed"], 1);
-    assert!(
-        failure["message"]
-            .as_str()
-            .unwrap()
-            .ends_with("2025-04-01_b.jpg")
-    );
+    let other = [bytes.as_slice(), b"tail"].concat();
+    let batch = uuid::Uuid::new_v4().simple().to_string();
+    site.slot(&batch, 0, &[("2025-04-01_a.jpg", &bytes)]).await;
+    site.slot(&batch, 1, &[("2025-04-01_b.jpg", b"not a jpeg")])
+        .await;
+    site.slot(&batch, 2, &[("2025-04-01_c.jpg", &other)]).await;
+    let failure = site.wait_for_batch(&batch, false).await;
+    assert_eq!(failure["total"], 3);
+    assert_eq!(failure["pending"]["1"]["error"], "bad_image");
+    let jobs = site.get("/api/admin/jobs").await;
+    assert_eq!(jobs.as_array().unwrap().len(), 2);
+    let process = &jobs[0];
+    assert_eq!(process["kind"], "process");
+    assert_eq!(process["done"], 3);
+    assert_eq!(process["failed"], 1);
+    let files = site
+        .get(&format!(
+            "{STUDIO}jobs/{}/files",
+            process["id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(files[1]["name"], "2025-04-01_b.jpg");
+    assert_eq!(files[1]["jobId"], failure["pending"]["1"]["jobId"]);
     let before = site.manifest().await;
     assert_eq!(before["data"].as_array().unwrap().len(), 2);
-    assert_eq!(before["data"][0]["s3Key"], "2025-04-01_c.jpg");
-    assert_eq!(before["data"][1]["s3Key"], "2025-04-01_a.jpg");
-
-    fs::write(&broken, &bytes).unwrap();
-    assert_eq!(site.sync().await["total"], 1);
+    assert_eq!(before["data"][0]["title"], "c");
+    assert_eq!(before["data"][1]["title"], "a");
+    let new = [bytes.as_slice(), b"replaced"].concat();
+    site.task(site.upload(&[("2025-04-01_b.jpg", &new)], 202).await, true)
+        .await;
     let after = site.manifest().await;
-    assert_eq!(after["data"][0]["s3Key"], "2025-04-01_b.jpg");
+    assert_eq!(after["data"][0]["title"], "b");
     assert_eq!(after["data"][1], before["data"][0]);
     assert_eq!(after["data"][2], before["data"][1]);
 }
@@ -1169,15 +1455,14 @@ async fn interrupted_job_survives_restart() {
     let mut site = Site::new().await;
     site.sign_in(true).await;
     let bytes = image_bytes(site.root.path(), false);
-    let file = site.root.path().join("photos/after-restart.jpg");
-    fs::write(file, &bytes).unwrap();
     let db = kura::config::database(&site.root.path().join("data"))
         .await
         .unwrap();
-    let source = site.upload("", &[("first.jpg", &bytes)], 202).await;
+    let source = site.upload(&[("first.jpg", &bytes)], 202).await;
     site.task(source, true).await;
+    let before = site.manifest().await;
     // Recreate the durable state left by a process exit between claim and publication.
-    sqlx::query("INSERT INTO jobs(id,source,kind,state,payload) SELECT 'testjob',source,'sync','running','{\"kind\":\"sync\"}' FROM photos LIMIT 1")
+    sqlx::query("INSERT INTO jobs(id,source,kind,state,payload) SELECT 'testjob',source,'rebuild','running','{\"kind\":\"rebuild\",\"ids\":[]}' FROM photos LIMIT 1")
         .execute(&db).await.unwrap();
     db.close().await;
     let Site {
@@ -1192,7 +1477,11 @@ async fn interrupted_job_survives_restart() {
     let mut reopened = Site::open(root).await;
     reopened.cookie = cookie;
     reopened.task(json!({"id":"testjob"}), true).await;
-    assert_eq!(reopened.get("/api/admin/summary").await["visible"], 2);
+    assert_eq!(reopened.get("/api/admin/summary").await["visible"], 1);
+    assert_ne!(
+        reopened.manifest().await["data"][0]["thumbnailUrl"],
+        before["data"][0]["thumbnailUrl"]
+    );
 }
 
 #[cfg(unix)]
@@ -1228,7 +1517,13 @@ exec exiftool "$@"
     let mut site = Site::with_config(root, cfg).await;
     site.sign_in(true).await;
     let image = include_bytes!("fixtures/stripes.png");
-    let a = site.upload("", &[("first.png", image)], 202).await;
+    let tags = "/api/admin/tags";
+    for name in ["Color", "Erase", "Later", "Merged"] {
+        site.data("POST", tags, json!({"name":name}), 204).await;
+    }
+    let a = site
+        .upload_tags(&["Color", "Erase", "Merged"], &[("first.png", image)], 202)
+        .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while !site.root.path().join("started").exists() {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1236,7 +1531,17 @@ exec exiftool "$@"
     })
     .await
     .unwrap();
-    let b = site.upload("", &[("second.png", image)], 202).await;
+    let repeated = site
+        .upload_tags(&["Later"], &[("copy.png", image)], 202)
+        .await;
+    let duplicate = site.wait_for_job(repeated["id"].as_str().unwrap()).await;
+    assert_eq!(duplicate["duplicates"], 1);
+    assert_eq!(
+        duplicate["addedTags"], 0,
+        "The shared processor has not published the tags yet"
+    );
+    let other = image_bytes(site.root.path(), false);
+    let b = site.upload(&[("second.jpg", &other)], 202).await;
     let second = tokio::time::timeout(
         Duration::from_secs(4),
         site.wait_for_job(b["id"].as_str().unwrap()),
@@ -1244,15 +1549,102 @@ exec exiftool "$@"
     .await
     .unwrap();
     assert_eq!(second["state"], "done");
-    assert_eq!(
-        fs::read(site.root.path().join("photos/second.png")).unwrap(),
-        image
-    );
+    assert_eq!(fs::read(site.job_path(&b, 0, "jpg").await).unwrap(), other);
     assert!(site.manifest().await["data"].as_array().unwrap().is_empty());
+    let state = site
+        .get(&format!(
+            "{STUDIO}uploads/{}",
+            repeated["id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(state["pending"]["0"]["phase"], "process");
+    assert_eq!(state["pending"]["0"]["state"], "processing");
+    let rows = site.get(tags).await;
+    // A repeated rename must leave the queued tag selection intact.
+    for _ in 0..2 {
+        site.data(
+            "PATCH",
+            &format!("{tags}/{}", rows[0]["id"]),
+            json!({"name":"Tint, shade，色彩"}),
+            204,
+        )
+        .await;
+    }
+    site.request(
+        "DELETE",
+        &format!("{tags}/{}", rows[1]["id"]),
+        &[],
+        vec![],
+        204,
+    )
+    .await;
+    site.data(
+        "POST",
+        &format!("{tags}/{}/merge", rows[2]["id"]),
+        json!({"targetId":rows[3]["id"]}),
+        204,
+    )
+    .await;
     fs::write(site.root.path().join("resume"), "").unwrap();
     site.task(a, true).await;
     site.task(b, true).await;
+    let first = site.get("/api/admin/photos?tag=Merged").await;
+    assert_eq!(first["items"][0]["originalName"], "first.png");
+    assert_eq!(
+        first["items"][0]["tags"],
+        json!(["Tint, shade，色彩", "Merged"])
+    );
+    assert_eq!(site.get(tags).await.as_array().unwrap().len(), 2);
+    let state = site
+        .get(&format!(
+            "{STUDIO}uploads/{}",
+            repeated["id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(state["state"], "done");
+    assert_eq!(state["pending"], json!({}));
+    assert_eq!(state["results"]["0"]["state"], "duplicate");
     assert_eq!(site.manifest().await["data"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn repeated_file_waits_for_the_first_files_publication() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let image = include_bytes!("fixtures/stripes.png");
+    let batch = uuid::Uuid::new_v4().simple().to_string();
+    let job = site.slot(&batch, 0, &[("first.png", image)]).await;
+    site.slot(&batch, 1, &[("copy.png", image)]).await;
+    site.wait_for_batch(&batch, true).await;
+    let url = format!("{STUDIO}uploads/{batch}");
+    let db = kura::config::database(&site.root.path().join("data"))
+        .await
+        .unwrap();
+    // Recreate a shared processor in the interval between indexing and the
+    // public snapshot swap, even when the first job normally finishes faster.
+    let process: String =
+        sqlx::query_scalar("UPDATE jobs SET state='running' WHERE upload_id=? RETURNING id")
+            .bind(job["id"].as_str().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE job_files SET processor_id=? WHERE duplicate=1")
+        .bind(process)
+        .execute(&db)
+        .await
+        .unwrap();
+    let published = site.get(&url).await;
+    assert_eq!(published["duplicates"], 1);
+    assert_eq!(published["results"]["1"]["state"], "duplicate");
+    sqlx::query("UPDATE job_files SET photo_id='awaiting-snapshot'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = site.get(&url).await;
+    assert_eq!(state["total"], 2);
+    assert_eq!(state["results"], json!({}));
+    assert_eq!(state["pending"]["0"]["state"], "publishing");
+    assert_eq!(state["pending"]["1"]["state"], "publishing");
 }
 
 #[tokio::test]
@@ -1261,20 +1653,22 @@ async fn derivative_failure_keeps_the_original_and_retries_after_restart() {
     site.sign_in(true).await;
     let root = site.root.path();
     let image = include_bytes!("fixtures/stripes.png");
-    let managed = root.join("photos/.kura");
-    fs::create_dir_all(&managed).unwrap();
+    let photos = root.join("photos");
     // Block just the sharing card write, after the thumbnail has succeeded.
-    let blocked = managed.join("previews");
+    let blocked = photos.join("previews");
     fs::write(&blocked, b"not a directory").unwrap();
-    let upload = site.upload("", &[("photo.png", image)], 202).await;
+    let upload = site.upload(&[("photo.png", image)], 202).await;
     let id = upload["id"].as_str().unwrap();
     let job = site.task(upload.clone(), false).await;
     assert_eq!(job["kind"], "process");
     assert_eq!(job["uploadId"], id);
     assert_eq!(site.wait_for_job(id).await["state"], "done");
-    assert_eq!(fs::read(root.join("photos/photo.png")).unwrap(), image);
-    assert_eq!(fs::read_dir(managed.join("thumbnails")).unwrap().count(), 0);
-    assert_eq!(fs::read_dir(managed.join("uploads")).unwrap().count(), 0);
+    assert_eq!(
+        fs::read(site.job_path(&job, 0, "png").await).unwrap(),
+        image
+    );
+    assert_eq!(shard_file_count(&photos.join("thumbnails")), 0);
+    assert_eq!(fs::read_dir(photos.join("uploads")).unwrap().count(), 0);
     assert_eq!(fs::read_dir(root.join("data/staging")).unwrap().count(), 0);
     assert_eq!(
         site.get(&format!("{STUDIO}jobs/{id}/files")).await[0]["state"],
@@ -1288,11 +1682,22 @@ async fn derivative_failure_keeps_the_original_and_retries_after_restart() {
         site.get(&progress).await["pending"]["0"]["jobId"],
         processing
     );
+    let another = site
+        .upload_tags(&["Blue"], &[("other.png", image)], 202)
+        .await;
+    let other_id = another["id"].as_str().unwrap();
+    assert_eq!(site.wait_for_job(other_id).await["duplicates"], 1);
+    let other_progress = format!("{STUDIO}uploads/{other_id}");
+    let pending = site.wait_for_batch(other_id, false).await;
+    assert_eq!(pending["state"], "failed");
+    assert_eq!(site.wait_for_job(other_id).await["addedTags"], 0);
+    assert_eq!(pending["pending"]["0"]["jobId"], processing);
+    assert_eq!(pending["results"], json!({}));
     fs::remove_file(blocked).unwrap();
     assert_eq!(
-        site.sync().await["total"],
+        site.rebuild().await["total"],
         0,
-        "A scan cannot take over unfinished processing"
+        "A rebuild cannot take over unfinished processing"
     );
     let Site {
         root,
@@ -1305,7 +1710,7 @@ async fn derivative_failure_keeps_the_original_and_retries_after_restart() {
     tokio::task::yield_now().await;
     let mut reopened = Site::open(root).await;
     reopened.cookie = cookie;
-    assert_eq!(reopened.get(&details).await[0]["key"], "photo.png");
+    assert_eq!(reopened.get(&details).await[0]["name"], "photo.png");
     let retry = reopened
         .data(
             "POST",
@@ -1315,94 +1720,297 @@ async fn derivative_failure_keeps_the_original_and_retries_after_restart() {
         )
         .await;
     reopened.task(retry, true).await;
-    assert_eq!(
-        reopened.get(&progress).await,
-        json!({"state":"done","pending":{}})
-    );
+    assert_eq!(reopened.get(&progress).await["state"], "done");
+    assert_eq!(reopened.get(&progress).await["pending"], json!({}));
     assert_eq!(reopened.get(&details).await[0]["state"], "done");
+    let settled = reopened.get(&other_progress).await;
+    assert_eq!(settled["state"], "done");
+    assert_eq!(settled["pending"], json!({}));
+    assert_eq!(settled["results"]["0"]["state"], "duplicate");
+    assert_eq!(settled["addedTags"], 1);
+    assert_eq!(reopened.wait_for_job(other_id).await["addedTags"], 1);
     assert_eq!(
         reopened.manifest().await["data"][0]["tags"],
-        json!(["Color"])
+        json!(["Color", "Blue"])
     );
-    assert!(managed.join("previews").is_dir());
+    assert!(photos.join("previews").is_dir());
 }
 
 #[tokio::test]
-async fn legacy_upload_and_cached_previews_survive_upgrade() {
-    use sha2::{Digest, Sha256};
-    let root = tempfile::tempdir().unwrap();
-    let data = root.path().join("data");
-    let job = uuid::Uuid::new_v4().simple().to_string();
-    let pending = data.join("staging").join(&job);
-    fs::create_dir_all(&pending).unwrap();
-    fs::write(pending.join("3"), include_bytes!("fixtures/stripes.png")).unwrap();
-    let db = sqlx::SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(data.join("kura.db"))
-            .create_if_missing(true),
-    )
-    .await
-    .unwrap();
-    let mut before = sqlx::migrate!();
-    before.migrations.to_mut().retain(|m| m.version < 5);
-    before.run(&db).await.unwrap();
-    let source = hex::encode(Sha256::digest(br#"["local","","",""]"#));
-    let payload =
-        json!({"kind":"upload","files":[{"index":3,"key":"old.png","video":null}],"tags":["Old"]});
-    sqlx::query("INSERT INTO jobs(id,source,kind,state,total,failed,payload) VALUES(?,?,'upload','failed',1,1,?)")
-        .bind(&job).bind(source).bind(payload.to_string()).execute(&db).await.unwrap();
-    db.close().await;
-    let mut site = Site::open(root).await;
+async fn dismissed_and_missing_live_photos_reuse_their_originals_safely() {
+    let mut site = Site::new().await;
     site.sign_in(true).await;
-    let retry = site
-        .data(
-            "POST",
-            &format!("{STUDIO}jobs/{job}/retry"),
-            Value::Null,
-            200,
-        )
-        .await;
-    site.task(retry, true).await;
-    assert!(!pending.exists());
+    let image = include_bytes!("fixtures/stripes.png");
+    let files: &[(&str, &[u8])] = &[("first.png", image), ("first.MOV", QUICKTIME_HEADER)];
+    let photos = site.root.path().join("photos");
+    let previews = photos.join("previews");
+    fs::write(&previews, b"blocked").unwrap();
+    let first = site.upload(files, 202).await;
+    let failed = site.task(first.clone(), false).await;
+    let original = site.job_path(&failed, 0, "png").await;
+    let movie = site.job_path(&failed, 0, "mov").await;
+    let modified = fs::metadata(&original).unwrap().modified().unwrap();
+    let process = failed["id"].as_str().unwrap();
+    let repeated = site.upload_tags(&["Dismissed"], files, 202).await;
+    let repeated = repeated["id"].as_str().unwrap();
+    assert_eq!(site.wait_for_job(repeated).await["duplicates"], 1);
+    let shared = format!("{STUDIO}uploads/{repeated}");
+    site.wait_for_batch(repeated, false).await;
+    site.request(
+        "DELETE",
+        &format!("{STUDIO}jobs/{process}"),
+        &[],
+        vec![],
+        204,
+    )
+    .await;
+    assert_eq!(
+        site.get(&format!(
+            "{STUDIO}uploads/{}",
+            first["id"].as_str().unwrap()
+        ))
+        .await["discarded"],
+        json!([0])
+    );
+    assert_eq!(site.get(&shared).await["discarded"], json!([0]));
+    assert!(movie.exists() && original.exists());
+    fs::remove_file(previews).unwrap();
+    site.task(site.upload(files, 202).await, true).await;
+    // Publishing the same content later must not resurrect dismissed jobs.
+    assert_eq!(site.get(&shared).await["discarded"], json!([0]));
+    assert_eq!(site.get(&shared).await["results"], json!({}));
+    assert_eq!(site.wait_for_job(repeated).await["addedTags"], 0);
+    assert_eq!(
+        site.get(&format!("{STUDIO}jobs/{repeated}/files")).await[0]["addedTags"],
+        0
+    );
     let photo = &site.manifest().await["data"][0];
-    assert_eq!(photo["tags"], json!(["Old"]));
+    assert_eq!(photo["tags"], json!(["Color"]));
+    let id = photo["id"].as_str().unwrap();
+    assert_eq!(original, photos.join(original_key(id, "png")));
+    assert_eq!(
+        fs::metadata(&original).unwrap().modified().unwrap(),
+        modified
+    );
+    site.data(
+        "PATCH",
+        &format!("{STUDIO}photos/{id}"),
+        json!({"title":"Manual","description":"Saved","tags":["Sea"]}),
+        204,
+    )
+    .await;
+    fs::remove_file(&movie).unwrap();
+    site.task(site.batch("rebuild", id).await, false).await;
+    assert_eq!(site.get("/api/admin/summary").await["missing"], 1);
+    fs::write(&movie, b"unrelated").unwrap();
+    let conflict = site.task(site.upload(files, 202).await, false).await;
+    assert_eq!(conflict["kind"], "upload");
+    assert_eq!(fs::read(&movie).unwrap(), b"unrelated");
+    fs::remove_file(&movie).unwrap();
+    let renamed: &[(&str, &[u8])] = &[("new.png", image), ("new.mov", QUICKTIME_HEADER)];
+    site.task(site.upload_tags(&["Sky"], renamed, 202).await, true)
+        .await;
+    let item = &site.get("/api/admin/photos").await["items"][0];
+    assert_eq!(item["id"], id);
+    assert_eq!(item["originalName"], "first.png");
+    assert_eq!(item["title"], "Manual");
+    assert_eq!(item["description"], "Saved");
+    assert_eq!(item["tags"], json!(["Sea", "Sky"]));
+    assert_eq!(
+        fs::metadata(&original).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_eq!(fs::read(&movie).unwrap(), QUICKTIME_HEADER);
+    assert_eq!(site.get("/api/admin/summary").await["missing"], 0);
+    assert_eq!(
+        site.task(site.upload(files, 202).await, true).await["duplicates"],
+        1
+    );
+    site.batch("remove", id).await;
+    site.task(site.batch("delete", id).await, true).await;
+    assert!(!original.exists() && !movie.exists());
+    site.task(site.upload(files, 202).await, true).await;
+    assert_ne!(site.manifest().await["data"][0]["id"], id);
+}
+
+#[tokio::test]
+async fn previews_only_use_the_selected_storage() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let bytes = include_bytes!("fixtures/stripes.png");
+    site.task(site.upload(&[("first.png", bytes)], 202).await, true)
+        .await;
+    let photo = &site.manifest().await["data"][0];
+    let id = photo["id"].as_str().unwrap();
     let rev = photo["thumbnailUrl"]
         .as_str()
         .unwrap()
         .split_once("?v=")
         .unwrap()
         .1;
-    let legacy = data.join("cache").join(rev);
-    fs::create_dir_all(&legacy).unwrap();
+    let root = site.root.path();
+    let cache = root.join("data/cache").join(rev);
+    fs::create_dir_all(&cache).unwrap();
+    // Neither a stale local cache nor unrelated hidden files may become public.
     for (folder, name, url) in [
         ("thumbnails", "thumb.jpg", "thumbnailUrl"),
         ("previews", "og.jpg", "ogImageUrl"),
     ] {
-        let stored = site
-            .root
-            .path()
-            .join(format!("photos/.kura/{folder}/{rev}.jpg"));
-        let bytes = fs::read(&stored).unwrap();
-        fs::rename(stored, legacy.join(name)).unwrap();
+        let path = root.join("photos").join(derivative_key(folder, rev));
+        fs::rename(path, cache.join(name)).unwrap();
+        let hidden = root.join("photos/.kura").join(folder);
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join(format!("{rev}.jpg")), b"unrelated").unwrap();
+        site.request("GET", photo[url].as_str().unwrap(), &[], vec![], 404)
+            .await;
+    }
+    site.request(
+        "GET",
+        &format!("{STUDIO}photos/{id}/thumb"),
+        &[],
+        vec![],
+        404,
+    )
+    .await;
+    site.task(site.batch("rebuild", id).await, true).await;
+    let rebuilt = &site.manifest().await["data"][0];
+    for url in ["thumbnailUrl", "ogImageUrl"] {
+        site.request("GET", rebuilt[url].as_str().unwrap(), &[], vec![], 200)
+            .await;
+    }
+    assert!(cache.join("thumb.jpg").is_file() && cache.join("og.jpg").is_file());
+    for dir in ["thumbnails", "previews"] {
         assert_eq!(
-            site.request("GET", photo[url].as_str().unwrap(), &[], vec![], 200)
+            fs::read(root.join(format!("photos/.kura/{dir}/{rev}.jpg"))).unwrap(),
+            b"unrelated"
+        );
+    }
+}
+
+#[tokio::test]
+async fn content_is_unique_per_storage_for_both_inserts_and_updates() {
+    use sqlx::Connection;
+    let mut db = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&mut db).await.unwrap();
+    let insert = "INSERT INTO photos(id,source,key,original_name,revision,stamp,item)
+                  VALUES(?1,?2,?1||'.jpg','file.jpg',?1,'stamp',json_object('digest',?3))";
+    for (id, source, digest) in [
+        ("first", "a", "same"),
+        ("second", "a", "other"),
+        ("third", "b", "same"),
+    ] {
+        sqlx::query(insert)
+            .bind(id)
+            .bind(source)
+            .bind(digest)
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+    let error = sqlx::query(insert)
+        .bind("fourth")
+        .bind("a")
+        .bind("same")
+        .execute(&mut db)
+        .await
+        .unwrap_err();
+    assert!(error.as_database_error().unwrap().is_unique_violation());
+    let error =
+        sqlx::query("UPDATE photos SET item=json_set(item,'$.digest','same') WHERE id='second'")
+            .execute(&mut db)
+            .await
+            .unwrap_err();
+    assert!(error.as_database_error().unwrap().is_unique_violation());
+}
+
+#[tokio::test]
+async fn media_uses_stored_keys_and_revision_independently_of_public_names() {
+    use sha2::{Digest, Sha256};
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let image = include_bytes!("fixtures/stripes.png");
+    let files: &[(&str, &[u8])] = &[("shore.png", image), ("shore.MOV", QUICKTIME_HEADER)];
+    site.task(site.upload(files, 202).await, true).await;
+    let photo = &site.manifest().await["data"][0];
+    let id = photo["id"].as_str().unwrap();
+    let library = site.root.path().join("photos");
+    let db = kura::config::database(&site.root.path().join("data"))
+        .await
+        .unwrap();
+    let revision: String = sqlx::query_scalar("SELECT revision FROM photos WHERE id=?")
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let thumb = library.join(derivative_key("thumbnails", &revision));
+    let card = library.join(derivative_key("previews", &revision));
+    // Use content hashes as filenames without changing the photo ID or its public URLs.
+    let image_key = original_key(&hex::encode(Sha256::digest(image)), "png");
+    let video_key = original_key(&hex::encode(Sha256::digest(QUICKTIME_HEADER)), "mov");
+    for (ext, key) in [("png", &image_key), ("mov", &video_key)] {
+        let dst = library.join(key);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::rename(library.join(original_key(id, ext)), dst).unwrap();
+    }
+    let url = format!("/media/{id}/thumb.jpg");
+    sqlx::query(
+        "UPDATE photos SET key=?,video=?,item=json_set(item,'$.thumbnailUrl',?) WHERE id=?",
+    )
+    .bind(&image_key)
+    .bind(&video_key)
+    .bind(&url)
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let Site {
+        root,
+        router,
+        _service,
+        cookie,
+    } = site;
+    drop(router);
+    drop(_service);
+    tokio::task::yield_now().await;
+    let mut site = Site::open(root).await;
+    site.cookie = cookie;
+    let data = site.manifest().await;
+    let current = &data["data"][0];
+    assert_eq!(current["thumbnailUrl"], url);
+    assert!(!data.to_string().contains(&image_key));
+    assert!(!data.to_string().contains(&video_key));
+    for (url, file) in [
+        (url, &thumb),
+        (format!("{STUDIO}photos/{id}/thumb"), &thumb),
+        (format!("/og/{id}"), &card),
+    ] {
+        let (_, body) = site.request("GET", &url, &[], vec![], 200).await;
+        assert_eq!(body, fs::read(file).unwrap());
+    }
+    for (url, bytes) in [
+        (&current["originalUrl"], image.as_slice()),
+        (&current["video"]["videoUrl"], QUICKTIME_HEADER),
+    ] {
+        assert_eq!(
+            site.request("GET", url.as_str().unwrap(), &[], vec![], 200)
                 .await
                 .1,
             bytes
         );
     }
-    site.task(
-        site.batch("rebuild", photo["id"].as_str().unwrap()).await,
-        true,
-    )
-    .await;
-    assert!(!legacy.exists());
+    assert_eq!(site.rebuild().await["done"], 1);
+    assert_eq!(site.manifest().await["data"][0]["id"], id);
+    assert!(!thumb.exists() && !card.exists());
     assert_eq!(
-        fs::read_dir(site.root.path().join("photos/.kura/thumbnails"))
-            .unwrap()
-            .count(),
+        site.task(site.upload(files, 202).await, true).await["duplicates"],
         1
     );
+    site.batch("remove", id).await;
+    site.task(site.batch("delete", id).await, true).await;
+    assert!(!library.join(image_key).exists() && !library.join(video_key).exists());
 }
 
 #[tokio::test]
@@ -1411,12 +2019,14 @@ async fn recovers_stored_batch_and_cleans_only_owned_abandoned_objects() {
     site.sign_in(true).await;
     let photo = include_bytes!("fixtures/stripes.png");
     let library = site.root.path().join("photos");
-    let incoming = library.join(".kura/uploads");
-    let thumbs = library.join(".kura/thumbnails");
+    let incoming = library.join("uploads");
+    let thumb = |rev: &str| library.join(derivative_key("thumbnails", rev));
     // This unfinished transfer and its incoming object must survive recovery.
     fs::write(library.join("conflict.png"), b"different").unwrap();
-    let failed = site.upload("", &[("conflict.png", photo)], 202).await;
+    fs::write(library.join("originals"), b"block storage").unwrap();
+    let failed = site.upload(&[("conflict.png", photo)], 202).await;
     site.task(failed.clone(), false).await;
+    fs::remove_file(library.join("originals")).unwrap();
     let retry = failed["id"].as_str().unwrap();
     let db = kura::config::database(&site.root.path().join("data"))
         .await
@@ -1430,7 +2040,11 @@ async fn recovers_stored_batch_and_cleans_only_owned_abandoned_objects() {
     let abandoned = uuid::Uuid::new_v4().simple().to_string();
     let unknown = uuid::Uuid::new_v4().simple().to_string();
     // Simulate a stop after the original was stored but before scheduling.
-    fs::write(library.join("stored.png"), photo).unwrap();
+    use sha2::{Digest, Sha256};
+    let photo_id = uuid::Uuid::new_v4().simple().to_string();
+    let key = original_key(&photo_id, "png");
+    fs::create_dir_all(library.join(&key).parent().unwrap()).unwrap();
+    fs::write(library.join(&key), photo).unwrap();
     sqlx::query(
         "INSERT INTO jobs(id,source,kind,state,payload,total) VALUES(?,?,'upload','running',?,1)",
     )
@@ -1440,11 +2054,17 @@ async fn recovers_stored_batch_and_cleans_only_owned_abandoned_objects() {
     .execute(&db)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO job_files(job_id,idx,key,state) VALUES(?,0,'stored.png','stored')")
-        .bind(&batch)
-        .execute(&db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO job_files(job_id,idx,key,state,original_name,tags,photo_id,checksum)
+                 VALUES(?,0,?,'stored','stored.png',json_array('Recovered'),?,?)",
+    )
+    .bind(&batch)
+    .bind(&key)
+    .bind(&photo_id)
+    .bind(hex::encode(Sha256::digest(photo)))
+    .execute(&db)
+    .await
+    .unwrap();
     for id in [&abandoned, &batch] {
         fs::write(incoming.join(format!("{id}-0")), photo).unwrap();
         sqlx::query("INSERT INTO incoming_files(source,batch,idx) VALUES(?,?,0)")
@@ -1454,9 +2074,11 @@ async fn recovers_stored_batch_and_cleans_only_owned_abandoned_objects() {
             .await
             .unwrap();
     }
-    fs::create_dir_all(&thumbs).unwrap();
-    fs::write(thumbs.join(format!("{abandoned}.jpg")), b"orphan").unwrap();
-    fs::write(thumbs.join(format!("{unknown}.jpg")), b"unrelated").unwrap();
+    for rev in [&abandoned, &unknown] {
+        fs::create_dir_all(thumb(rev).parent().unwrap()).unwrap();
+    }
+    fs::write(thumb(&abandoned), b"orphan").unwrap();
+    fs::write(thumb(&unknown), b"unrelated").unwrap();
     sqlx::query("INSERT INTO preview_revisions(source,revision) VALUES(?,?)")
         .bind(&source)
         .bind(&abandoned)
@@ -1482,8 +2104,8 @@ async fn recovers_stored_batch_and_cleans_only_owned_abandoned_objects() {
         reopened.manifest().await["data"][0]["tags"],
         json!(["Recovered"])
     );
-    assert!(!thumbs.join(format!("{abandoned}.jpg")).exists());
-    assert!(thumbs.join(format!("{unknown}.jpg")).exists());
+    assert!(!thumb(&abandoned).exists());
+    assert!(thumb(&unknown).exists());
     assert_eq!(fs::read_dir(&incoming).unwrap().count(), 1);
     assert!(incoming.join(format!("{retry}-0")).is_file());
     reopened
@@ -1499,24 +2121,314 @@ async fn recovers_stored_batch_and_cleans_only_owned_abandoned_objects() {
 const QUICKTIME_HEADER: &[u8] =
     b"\x00\x00\x00\x20ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
 
+const LIVE_PAIR: &[(&str, &[u8])] = &[
+    ("live.png", include_bytes!("fixtures/stripes.png")),
+    ("live.mov", QUICKTIME_HEADER),
+];
+
 #[tokio::test]
-async fn sync_waits_for_both_members_of_an_interrupted_live_photo() {
+async fn original_video_is_checked_before_retrying_publication() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let image = include_bytes!("fixtures/stripes.png");
+    let movie = [QUICKTIME_HEADER, b"one"].concat();
+    let replaced = [QUICKTIME_HEADER, b"two"].concat();
+    let pair: &[(&str, &[u8])] = &[("live.png", image), ("live.mov", &movie)];
+    let photos = site.root.path().join("photos");
+    let previews = photos.join("previews");
+    fs::write(&previews, b"blocked").unwrap();
+    let failed = site.task(site.upload(pair, 202).await, false).await;
+    assert_eq!(failed["kind"], "process");
+    let path = site.job_path(&failed, 0, "mov").await;
+    fs::remove_file(previews).unwrap();
+    let retry = format!("{STUDIO}jobs/{}/retry", failed["id"].as_str().unwrap());
+
+    // The replacement is a valid movie with the same length as the original.
+    fs::write(&path, &replaced).unwrap();
+    let changed = site
+        .task(site.data("POST", &retry, Value::Null, 200).await, false)
+        .await;
+    assert!(changed["message"].as_str().unwrap().starts_with("changed"));
+    assert_eq!(site.manifest().await["data"], json!([]));
+    assert_eq!(shard_file_count(&photos.join("thumbnails")), 0);
+    assert_eq!(fs::read(&path).unwrap(), replaced);
+
+    fs::write(&path, &movie).unwrap();
+    site.task(site.data("POST", &retry, Value::Null, 200).await, true)
+        .await;
+    let manifest = site.manifest().await;
+    let id = manifest["data"][0]["id"].as_str().unwrap();
+    site.assert_media_keys(id, "png", Some(("mov", &movie)))
+        .await;
+    assert_eq!(
+        site.task(site.upload(pair, 202).await, true).await["duplicates"],
+        1
+    );
+    site.task(
+        site.upload(&[("new.png", image), ("new.mov", &replaced)], 202)
+            .await,
+        true,
+    )
+    .await;
+    assert_eq!(site.manifest().await["data"].as_array().unwrap().len(), 2);
+}
+
+// Fail after OpenDAL commits the original, before job_files can record success.
+async fn interrupt_original_store(site: &Site, files: &[(&str, &[u8])]) -> Value {
+    let db = kura::config::database(&site.root.path().join("data"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER interrupt_store BEFORE UPDATE OF state ON job_files
+         WHEN NEW.state='stored' BEGIN SELECT raise(ABORT,'interrupted store'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let failed = site.task(site.upload(files, 202).await, false).await;
+    sqlx::query("DROP TRIGGER interrupt_store")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    assert_eq!(failed["kind"], "upload");
+    assert_eq!(failed["message"], "database_failed");
+    failed
+}
+
+#[tokio::test]
+async fn original_survives_a_failed_state_update_and_discard_without_duplication() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let files = &LIVE_PAIR[..1];
+    let failed = interrupt_original_store(&site, files).await;
+    let original = site.job_path(&failed, 0, "png").await;
+    let photos = site.root.path().join("photos");
+    assert_eq!(fs::read(&original).unwrap(), files[0].1);
+    let url = format!("{STUDIO}jobs/{}", failed["id"].as_str().unwrap());
+    site.request("DELETE", &url, &[], vec![], 204).await;
+    assert_eq!(fs::read_dir(photos.join("uploads")).unwrap().count(), 0);
+    assert_eq!(fs::read(&original).unwrap(), files[0].1);
+    let Site {
+        root,
+        router,
+        _service,
+        cookie,
+    } = site;
+    drop(router);
+    drop(_service);
+    tokio::task::yield_now().await;
+    let mut reopened = Site::open(root).await;
+    reopened.cookie = cookie;
+    assert_eq!(reopened.manifest().await["data"], json!([]));
+    let published = reopened.task(reopened.upload(files, 202).await, true).await;
+    assert_eq!(reopened.job_path(&published, 0, "png").await, original);
+    assert_eq!(shard_file_count(&photos.join("originals")), 1);
+}
+
+#[tokio::test]
+async fn original_pair_is_reused_even_before_discarding_an_interrupted_upload() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let files: &[(&str, &[u8])] = &[
+        ("live.mov", QUICKTIME_HEADER),
+        ("live.png", include_bytes!("fixtures/stripes.png")),
+    ];
+    let failed = interrupt_original_store(&site, files).await;
+    let original = site.job_path(&failed, 0, "png").await;
+    let video = site.job_path(&failed, 0, "mov").await;
+    let published = site.task(site.upload(files, 202).await, true).await;
+    let url = format!("{STUDIO}jobs/{}", failed["id"].as_str().unwrap());
+    site.request("DELETE", &url, &[], vec![], 204).await;
+    assert_eq!(site.job_path(&published, 0, "png").await, original);
+    assert_eq!(fs::read(original).unwrap(), files[1].1);
+    assert_eq!(fs::read(video).unwrap(), QUICKTIME_HEADER);
+    assert_eq!(
+        shard_file_count(&site.root.path().join("photos/originals")),
+        2
+    );
+}
+
+#[tokio::test]
+async fn original_pair_is_kept_while_another_upload_can_resume_it() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let files = LIVE_PAIR;
+    let first = interrupt_original_store(&site, files).await;
+    let second = interrupt_original_store(&site, files).await;
+    let image = site.job_path(&first, 0, "png").await;
+    let video = site.job_path(&first, 0, "mov").await;
+    assert_eq!(site.job_path(&second, 0, "png").await, image);
+    fs::remove_file(&video).unwrap();
+
+    let discard = format!("{STUDIO}jobs/{}", first["id"].as_str().unwrap());
+    site.request("DELETE", &discard, &[], vec![], 204).await;
+    assert_eq!(fs::read(&image).unwrap(), files[0].1);
+    let retry = format!("{STUDIO}jobs/{}/retry", second["id"].as_str().unwrap());
+    let published = site
+        .task(site.data("POST", &retry, Value::Null, 200).await, true)
+        .await;
+    assert_eq!(site.job_path(&published, 0, "png").await, image);
+    assert_eq!(fs::read(video).unwrap(), QUICKTIME_HEADER);
+    assert_eq!(
+        shard_file_count(&site.root.path().join("photos/originals")),
+        2
+    );
+}
+
+#[tokio::test]
+async fn original_pair_discard_cleans_only_an_owned_incomplete_copy() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let files = LIVE_PAIR;
+    let failed = interrupt_original_store(&site, files).await;
+    let image = site.job_path(&failed, 0, "png").await;
+    let video = site.job_path(&failed, 0, "mov").await;
+    // Recreate the window between committing the still and the companion.
+    fs::remove_file(video).unwrap();
+    assert_eq!(fs::read(&image).unwrap(), files[0].1);
+    let url = format!("{STUDIO}jobs/{}", failed["id"].as_str().unwrap());
+    site.request("DELETE", &url, &[], vec![], 204).await;
+    assert!(!image.exists());
+    site.task(site.upload(files, 202).await, true).await;
+    assert_eq!(
+        shard_file_count(&site.root.path().join("photos/originals")),
+        2
+    );
+}
+
+#[tokio::test]
+async fn original_pair_discard_preserves_an_unrelated_companion() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let files = LIVE_PAIR;
+    let failed = interrupt_original_store(&site, files).await;
+    let image = site.job_path(&failed, 0, "png").await;
+    let video = site.job_path(&failed, 0, "mov").await;
+    // A different writer won the race for the companion's destination.
+    fs::remove_file(&video).unwrap();
+    fs::write(&video, b"unrelated").unwrap();
+    let url = format!("{STUDIO}jobs/{}", failed["id"].as_str().unwrap());
+    site.request("DELETE", &url, &[], vec![], 204).await;
+    assert_eq!(fs::read(&video).unwrap(), b"unrelated");
+    assert!(!image.exists());
+    let published = site.task(site.upload(files, 202).await, true).await;
+    assert_ne!(site.job_path(&published, 0, "mov").await, video);
+    assert_eq!(fs::read(&video).unwrap(), b"unrelated");
+}
+
+#[tokio::test]
+async fn original_discard_keeps_a_retryable_job_when_storage_is_unavailable() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let files = &LIVE_PAIR[..1];
+    let failed = interrupt_original_store(&site, files).await;
+    let original = site.job_path(&failed, 0, "png").await;
+    let photos = site.root.path().join("photos");
+    let originals = photos.join("originals");
+    let offline = photos.join("offline");
+    fs::rename(&originals, &offline).unwrap();
+    fs::write(&originals, b"unavailable").unwrap();
+    let id = failed["id"].as_str().unwrap();
+    let url = format!("{STUDIO}jobs/{id}");
+    site.request("DELETE", &url, &[], vec![], 502).await;
+    assert_eq!(site.wait_for_job(id).await["state"], "failed");
+    assert!(photos.join(format!("uploads/{id}-0")).is_file());
+    fs::remove_file(&originals).unwrap();
+    fs::rename(offline, &originals).unwrap();
+    let retry = site
+        .data("POST", &format!("{url}/retry"), Value::Null, 200)
+        .await;
+    let published = site.task(retry, true).await;
+    assert_eq!(site.job_path(&published, 0, "png").await, original);
+    assert_eq!(shard_file_count(&originals), 1);
+    assert_eq!(fs::read_dir(photos.join("uploads")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn original_repair_keeps_its_database_owner_during_storage() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let files = &LIVE_PAIR[..1];
+    let uploaded = site.task(site.upload(files, 202).await, true).await;
+    let image = site.job_path(&uploaded, 0, "png").await;
+    let manifest = site.manifest().await;
+    let photo = manifest["data"][0]["id"].as_str().unwrap();
+    fs::remove_file(&image).unwrap();
+    site.task(site.batch("rebuild", photo).await, false).await;
+
+    // Recreate the interval after a repair selects the missing photo's key
+    // but before the upload worker commits the new object.
+    let repair = interrupt_original_store(&site, files).await;
+    assert_eq!(site.job_path(&repair, 0, "png").await, image);
+    fs::remove_file(&image).unwrap();
+    let job = repair["id"].as_str().unwrap();
+    let db = kura::config::database(&site.root.path().join("data"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET state='running' WHERE id=?")
+        .bind(job)
+        .execute(&db)
+        .await
+        .unwrap();
+    let deletion = site.task(site.batch("delete", photo).await, false).await;
+    assert!(
+        deletion["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("upload_pending")
+    );
+    sqlx::query("UPDATE jobs SET state='failed' WHERE id=?")
+        .bind(job)
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    let retry = format!("{STUDIO}jobs/{job}/retry");
+    site.task(site.data("POST", &retry, Value::Null, 200).await, true)
+        .await;
+    assert_eq!(site.manifest().await["data"][0]["id"], photo);
+    assert_eq!(fs::read(image).unwrap(), files[0].1);
+}
+
+#[tokio::test]
+async fn retry_checks_both_members_of_an_interrupted_live_photo() {
     let mut site = Site::new().await;
     site.sign_in(true).await;
     let bytes = image_bytes(site.root.path(), false);
     let movie = QUICKTIME_HEADER;
     let photos = site.root.path().join("photos");
-    // Simulate a retry after the image was committed, with the video path
-    // occupied by a different object.
-    fs::write(photos.join("pair.jpg"), &bytes).unwrap();
-    fs::write(photos.join("pair.mov"), b"occupied").unwrap();
+    fs::write(photos.join("originals"), b"blocked").unwrap();
     let request = site
-        .upload("", &[("pair.jpg", &bytes), ("pair.mov", movie)], 202)
+        .upload(&[("pair.jpg", &bytes), ("pair.mov", movie)], 202)
         .await;
     let job = site.task(request, false).await;
     assert_eq!(job["kind"], "upload");
-    fs::remove_file(photos.join("pair.mov")).unwrap();
-    assert_eq!(site.sync().await["total"], 0);
+    fs::remove_file(photos.join("originals")).unwrap();
+    // Simulate a retry after the image was committed, with the video path
+    // occupied by a different object. Neither file may be overwritten.
+    let image_path = site.job_path(&job, 0, "jpg").await;
+    let movie_path = site.job_path(&job, 0, "mov").await;
+    fs::create_dir_all(image_path.parent().unwrap()).unwrap();
+    fs::write(&image_path, &bytes).unwrap();
+    fs::write(&movie_path, b"occupied").unwrap();
+    let refused = site
+        .data(
+            "POST",
+            &format!("{STUDIO}jobs/{}/retry", job["id"].as_str().unwrap()),
+            Value::Null,
+            200,
+        )
+        .await;
+    let conflict = site.task(refused, false).await;
+    assert!(
+        conflict["message"]
+            .as_str()
+            .unwrap()
+            .contains("storage_conflict")
+    );
+    assert_eq!(fs::read(&movie_path).unwrap(), b"occupied");
+    fs::remove_file(&movie_path).unwrap();
     assert_eq!(site.manifest().await["data"], json!([]));
 
     let id = job["id"].as_str().unwrap();
@@ -1531,7 +2443,42 @@ async fn sync_waits_for_both_members_of_an_interrupted_live_photo() {
     site.task(retry, true).await;
     let manifest = site.manifest().await;
     assert_eq!(manifest["data"][0]["video"]["type"], "live-photo");
-    assert_eq!(fs::read(photos.join("pair.mov")).unwrap(), movie);
+    assert_eq!(fs::read(&movie_path).unwrap(), movie);
+}
+
+#[tokio::test]
+async fn deleting_a_live_photo_checks_the_remaining_original_if_either_is_missing() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let root = site.root.path().join("photos");
+    for missing in ["mov", "png"] {
+        site.task(site.upload(LIVE_PAIR, 202).await, true).await;
+        let photo = &site.manifest().await["data"][0];
+        let id = photo["id"].as_str().unwrap();
+        let image = root.join(original_key(id, "png"));
+        let movie = root.join(original_key(id, "mov"));
+        let absent = root.join(original_key(id, missing));
+        fs::remove_file(&absent).unwrap();
+        site.task(site.batch("rebuild", id).await, false).await;
+        assert_eq!(site.get("/api/admin/summary").await["missing"], 1);
+
+        // A replacement at the missing path must block deletion of both.
+        fs::write(&absent, b"unrelated").unwrap();
+        let refused = site.task(site.batch("delete", id).await, false).await;
+        assert!(refused["message"].as_str().unwrap().starts_with("changed"));
+        assert!(image.exists() && movie.exists());
+        assert_eq!(fs::read(&absent).unwrap(), b"unrelated");
+
+        fs::remove_file(&absent).unwrap();
+        let retry = format!("{STUDIO}jobs/{}/retry", refused["id"].as_str().unwrap());
+        site.task(site.data("POST", &retry, Value::Null, 200).await, true)
+            .await;
+        assert!(!image.exists() && !movie.exists());
+        assert_eq!(site.get("/api/admin/summary").await["missing"], 0);
+        for dir in ["thumbnails", "previews"] {
+            assert_eq!(shard_file_count(&root.join(dir)), 0);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1541,23 +2488,33 @@ async fn companion_video_uses_byte_ranges() {
     let bytes = image_bytes(site.root.path(), false);
     let movie = QUICKTIME_HEADER;
     let job = site
-        .upload("", &[("live.MOV", movie), ("live.JPG", &bytes)], 202)
+        .upload(&[("live.MOV", movie), ("live.JPG", &bytes)], 202)
         .await;
     site.task(job, true).await;
     let manifest = site.manifest().await;
     let p = &manifest["data"][0];
     assert_eq!(p["video"]["type"], "live-photo");
+    site.assert_media_keys(p["id"].as_str().unwrap(), "jpg", Some(("mov", movie)))
+        .await;
     let path = p["video"]["videoUrl"].as_str().unwrap();
     let (headers, part) = site
         .request("GET", path, &[("range", "bytes=-8")], vec![], 206)
         .await;
     assert_eq!(headers[header::CONTENT_TYPE], "video/quicktime");
     assert_eq!(part, movie[movie.len() - 8..]);
-    assert_eq!(site.sync().await["total"], 0);
     site.batch("remove", p["id"].as_str().unwrap()).await;
     site.task(site.batch("delete", p["id"].as_str().unwrap()).await, true)
         .await;
-    assert!(!site.root.path().join("photos/live.MOV").exists());
+    let id = p["id"].as_str().unwrap();
+    assert_eq!(p["video"]["s3Key"], format!("{id}.mov"));
+    assert!(
+        !site
+            .root
+            .path()
+            .join("photos")
+            .join(original_key(id, "mov"))
+            .exists()
+    );
 }
 
 #[tokio::test]
@@ -1595,9 +2552,37 @@ async fn s3_library() {
     let mut bytes = image_bytes(site.root.path(), true);
     // Larger than a single default S3 multipart chunk.
     bytes.resize(12 * 1024 * 1024, 0);
-    let upload = site.upload("旅行 Test", &[("city.jpg", &bytes)], 202).await;
+    let upload = site
+        .upload(&[("city.jpg", &bytes), ("city.MOV", QUICKTIME_HEADER)], 202)
+        .await;
     site.task(upload, true).await;
-    assert_eq!(site.sync().await["total"], 0);
+    let duplicate = site
+        .upload_tags(
+            &["Duplicate"],
+            &[("other.jpg", &bytes), ("other.mov", QUICKTIME_HEADER)],
+            202,
+        )
+        .await;
+    let result = site.task(duplicate, true).await;
+    assert_eq!(result["duplicates"], 1);
+    assert_eq!(result["addedTags"], 1);
+    let id = site.manifest().await["data"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(store.exists(&original_key(&id, "jpg")).await.unwrap());
+    site.assert_media_keys(&id, "jpg", Some(("mov", QUICKTIME_HEADER)))
+        .await;
+    assert_eq!(
+        store
+            .read(&original_key(&id, "mov"))
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        QUICKTIME_HEADER
+    );
+    assert!(!store.exists("city.jpg").await.unwrap());
     let manifest = site.manifest().await;
     let p = &manifest["data"][0];
     let rev = p["thumbnailUrl"]
@@ -1607,7 +2592,7 @@ async fn s3_library() {
         .unwrap()
         .1;
     for (dir, url) in [("thumbnails", "thumbnailUrl"), ("previews", "ogImageUrl")] {
-        let key = format!(".kura/{dir}/{rev}.jpg");
+        let key = derivative_key(dir, rev);
         let stored = store.read(&key).await.unwrap().to_bytes();
         let (_, served) = site
             .request("GET", p[url].as_str().unwrap(), &[], vec![], 200)
@@ -1618,10 +2603,17 @@ async fn s3_library() {
             image::ImageFormat::Jpeg
         );
     }
-    assert!(store.list(".kura/uploads/").await.unwrap().is_empty());
-    assert!(!site.root.path().join("photos/.kura").exists());
-    assert!(!site.root.path().join("photos/旅行 Test").exists());
-    for dir in ["data/cache", "data/staging", "photos/.kura-tmp"] {
+    assert!(store.list("uploads/").await.unwrap().is_empty());
+    assert!(store.list(".kura/").await.unwrap().is_empty());
+    for path in [
+        "data/cache",
+        "photos/thumbnails",
+        "photos/previews",
+        "photos/旅行 Test",
+    ] {
+        assert!(!site.root.path().join(path).exists());
+    }
+    for dir in ["data/staging", "photos/uploads"] {
         assert_eq!(fs::read_dir(site.root.path().join(dir)).unwrap().count(), 0);
     }
     let (_, range) = site
@@ -1637,16 +2629,10 @@ async fn s3_library() {
     let id = p["id"].as_str().unwrap();
     site.task(site.batch("rebuild", id).await, true).await;
     for dir in ["thumbnails", "previews"] {
-        assert!(
-            !store
-                .exists(&format!(".kura/{dir}/{rev}.jpg"))
-                .await
-                .unwrap()
-        );
+        assert!(!store.exists(&derivative_key(dir, rev)).await.unwrap());
     }
     site.batch("remove", id).await;
     site.task(site.batch("delete", id).await, true).await;
-    site.sync().await;
     assert_eq!(site.manifest().await["data"], json!([]));
     assert!(
         store
@@ -1657,23 +2643,107 @@ async fn s3_library() {
             .is_empty()
     );
 
-    let upload = site.upload("", &[("damaged.jpg", b"damaged")], 202).await;
+    let pair = LIVE_PAIR;
+    site.task(site.upload(pair, 202).await, true).await;
+    let photo = &site.manifest().await["data"][0];
+    let id = photo["id"].as_str().unwrap();
+    store.delete(&original_key(id, "mov")).await.unwrap();
+    site.task(site.batch("rebuild", id).await, false).await;
+    site.task(site.batch("delete", id).await, true).await;
+    assert!(!store.exists(&original_key(id, "png")).await.unwrap());
+    assert_eq!(site.get("/api/admin/summary").await["missing"], 0);
+
+    // The S3 copy can succeed even if the database never records "stored".
+    for partial in [true, false] {
+        let failed = interrupt_original_store(&site, pair).await;
+        let url = format!("{STUDIO}jobs/{}", failed["id"].as_str().unwrap());
+        let items = site.get(&format!("{url}/files")).await;
+        let id = items[0]["photoId"].as_str().unwrap();
+        let image = original_key(id, "png");
+        let movie = original_key(id, "mov");
+        assert!(store.exists(&image).await.unwrap());
+        assert!(store.exists(&movie).await.unwrap());
+        if partial {
+            store.delete(&movie).await.unwrap();
+        }
+        site.request("DELETE", &url, &[], vec![], 204).await;
+        assert!(store.list("uploads/").await.unwrap().is_empty());
+        assert_eq!(store.exists(&image).await.unwrap(), !partial);
+        if !partial {
+            // Stop publication after reclaiming the pair. A retry must read
+            // and verify the S3 object even for a same-length replacement.
+            let db = kura::config::database(&site.root.path().join("data"))
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER interrupt_index BEFORE INSERT ON photos
+                         BEGIN SELECT raise(ABORT,'interrupted index'); END",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+            let interrupted = site.task(site.upload(pair, 202).await, false).await;
+            assert_eq!(interrupted["kind"], "process");
+            sqlx::query("DROP TRIGGER interrupt_index")
+                .execute(&db)
+                .await
+                .unwrap();
+            db.close().await;
+            let mut changed = QUICKTIME_HEADER.to_vec();
+            *changed.last_mut().unwrap() = 1;
+            store.write(&movie, changed).await.unwrap();
+            let retry = format!("{STUDIO}jobs/{}/retry", interrupted["id"].as_str().unwrap());
+            let refused = site
+                .task(site.data("POST", &retry, Value::Null, 200).await, false)
+                .await;
+            assert!(refused["message"].as_str().unwrap().starts_with("changed"));
+            assert_eq!(site.manifest().await["data"], json!([]));
+            store.write(&movie, QUICKTIME_HEADER).await.unwrap();
+            site.task(site.data("POST", &retry, Value::Null, 200).await, true)
+                .await;
+            assert_eq!(site.manifest().await["data"][0]["id"], id);
+            site.batch("remove", id).await;
+            site.task(site.batch("delete", id).await, true).await;
+        }
+        assert!(
+            store
+                .list_with("")
+                .recursive(true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let upload = site.upload(&[("damaged.jpg", b"damaged")], 202).await;
     let uploaded = site.wait_for_job(upload["id"].as_str().unwrap()).await;
     assert_eq!(uploaded["state"], "done");
     let failed = site.task(upload, false).await;
     assert_eq!(failed["kind"], "process");
     assert_eq!(
-        store.read("damaged.jpg").await.unwrap().to_bytes().as_ref(),
+        store
+            .read(
+                site.job_path(&failed, 0, "jpg")
+                    .await
+                    .strip_prefix(site.root.path().join("photos"))
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
         b"damaged"
     );
-    assert!(store.list(".kura/uploads/").await.unwrap().is_empty());
+    assert!(store.list("uploads/").await.unwrap().is_empty());
     assert_eq!(
         fs::read_dir(site.root.path().join("data/staging"))
             .unwrap()
             .count(),
         0
     );
-    store.write("damaged.jpg", bytes).await.unwrap();
+
     let retry = site
         .data(
             "POST",
@@ -1682,8 +2752,8 @@ async fn s3_library() {
             200,
         )
         .await;
-    site.task(retry, true).await;
-    assert_eq!(site.manifest().await["data"][0]["s3Key"], "damaged.jpg");
+    site.task(retry, false).await;
+    assert_eq!(site.manifest().await["data"], json!([]));
 }
 
 #[tokio::test]
@@ -1691,9 +2761,9 @@ async fn restore_and_delete_recheck_external_changes() {
     let mut site = Site::new().await;
     site.sign_in(true).await;
     let bytes = image_bytes(site.root.path(), false);
-    let filepath = site.root.path().join("photos/river.jpg");
-    fs::write(&filepath, &bytes).unwrap();
-    site.sync().await;
+    let upload = site.upload(&[("river.jpg", &bytes)], 202).await;
+    let filepath = site.job_path(&upload, 0, "jpg").await;
+    site.task(upload, true).await;
     let manifest = site.manifest().await;
     let id = manifest["data"][0]["id"].as_str().unwrap();
     site.batch("remove", id).await;
@@ -1702,18 +2772,21 @@ async fn restore_and_delete_recheck_external_changes() {
     let job = site.task(site.batch("delete", id).await, false).await;
     assert!(job["message"].as_str().unwrap().starts_with("changed"));
     assert_eq!(fs::read(&filepath).unwrap(), modified);
-    assert_eq!(site.batch("restore", id).await["needsSync"], 1);
+    assert_eq!(site.batch("restore", id).await["needsRebuild"], 1);
     assert_eq!(site.manifest().await["data"], json!([]));
-    site.sync().await;
-    assert_eq!(site.manifest().await["data"][0]["width"], 120);
+    site.task(site.batch("rebuild", id).await, false).await;
+    assert_eq!(site.manifest().await["data"], json!([]));
+    fs::write(&filepath, &bytes).unwrap();
+    site.task(site.batch("rebuild", id).await, true).await;
+    assert_eq!(site.manifest().await["data"][0]["width"], 224);
     let retry = format!("/api/admin/jobs/{}/retry", job["id"].as_str().unwrap());
     let task = site.data("POST", &retry, Value::Null, 200).await;
     let job = site.task(task, false).await;
     assert!(job["message"].as_str().unwrap().starts_with("published"));
-    assert_eq!(fs::read(&filepath).unwrap(), modified);
+    assert_eq!(fs::read(&filepath).unwrap(), bytes);
     site.batch("remove", id).await;
     fs::remove_file(&filepath).unwrap();
-    assert_eq!(site.batch("restore", id).await["needsSync"], 1);
+    assert_eq!(site.batch("restore", id).await["needsRebuild"], 1);
     assert_eq!(site.get("/api/admin/summary").await["missing"], 1);
 }
 
@@ -1722,30 +2795,28 @@ async fn failed_batch_retries_only_unfinished_photos() {
     let mut site = Site::new().await;
     site.sign_in(true).await;
     let bytes = image_bytes(site.root.path(), false);
-    let conflict = site.root.path().join("photos/two.jpg");
-    fs::write(&conflict, b"existing").unwrap();
-    let request = site
-        .upload(
-            "",
-            &[
-                ("one.jpg", &bytes),
-                ("two.jpg", &bytes),
-                ("three.jpg", &bytes),
-            ],
-            202,
+    let other = [bytes.as_slice(), b"tail"].concat();
+    let batch = uuid::Uuid::new_v4().simple().to_string();
+    site.slot(&batch, 0, &[("one.jpg", &bytes)]).await;
+    let job = site
+        .slot(
+            &batch,
+            1,
+            &[("two.jpg", &bytes), ("two.mov", b"bad header")],
         )
         .await;
-    let job = site.task(request, false).await;
-    assert_eq!(job["total"], 3);
-    assert_eq!(job["failed"], 1);
+    site.slot(&batch, 2, &[("three.jpg", &other)]).await;
+    let before_retry = site.wait_for_batch(&batch, false).await;
+    assert_eq!(before_retry["total"], 3);
+    assert_eq!(before_retry["results"].as_object().unwrap().len(), 2);
     let id = job["id"].as_str().unwrap();
-    let status = format!("{STUDIO}uploads/{id}");
+    let status = format!("{STUDIO}uploads/{batch}");
     assert_eq!(
-        site.get(&status).await,
-        json!({"state":"failed","pending":{"1":{"state":"failed","phase":"upload","jobId":id,"error":"duplicate"}}})
+        site.get(&status).await["pending"],
+        json!({"1":{"state":"failed","phase":"upload","jobId":id,"error":"bad_video"}})
     );
-    let staging = site.root.path().join("photos/.kura/uploads");
-    assert_eq!(fs::read_dir(&staging).unwrap().count(), 1);
+    let staging = site.root.path().join("photos/uploads");
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 2);
     assert!(staging.join(format!("{id}-1")).is_file());
     assert_eq!(
         fs::read_dir(site.root.path().join("data/staging"))
@@ -1754,8 +2825,8 @@ async fn failed_batch_retries_only_unfinished_photos() {
         0
     );
     let before = site.manifest().await;
-    assert_eq!(before["data"][0]["s3Key"], "three.jpg");
-    assert_eq!(before["data"][1]["s3Key"], "one.jpg");
+    assert_eq!(before["data"][0]["title"], "three");
+    assert_eq!(before["data"][1]["title"], "one");
     let untouched = &before["data"][0];
     site.data(
         "PATCH",
@@ -1764,7 +2835,19 @@ async fn failed_batch_retries_only_unfinished_photos() {
         204,
     )
     .await;
-    fs::remove_file(&conflict).unwrap();
+    // Simulate repair of a transiently corrupted staged video.
+    fs::write(staging.join(format!("{id}-1")), QUICKTIME_HEADER).unwrap();
+    let db = kura::config::database(&site.root.path().join("data"))
+        .await
+        .unwrap();
+    use sha2::{Digest, Sha256};
+    sqlx::query("UPDATE job_files SET video_checksum=? WHERE job_id=? AND idx=0")
+        .bind(hex::encode(Sha256::digest(QUICKTIME_HEADER)))
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
     let retry = site
         .data(
             "POST",
@@ -1773,12 +2856,11 @@ async fn failed_batch_retries_only_unfinished_photos() {
             200,
         )
         .await;
-    let result = site.task(retry, true).await;
-    assert_eq!(result["total"], 1);
-    assert_eq!(
-        site.get(&status).await,
-        json!({"state":"done","pending":{}})
-    );
+    assert_eq!(retry["id"], id);
+    let result = site.wait_for_batch(&batch, true).await;
+    assert_eq!(result["results"].as_object().unwrap().len(), 3);
+    assert_eq!(site.get(&status).await["state"], "done");
+    assert_eq!(site.get(&status).await["pending"], json!({}));
     let after = site.manifest().await;
     let entries = after["data"].as_array().unwrap();
     assert_eq!(entries.len(), 3);
@@ -1812,10 +2894,12 @@ async fn embedded_motion_photo_and_conflicting_movie() {
     let mut embedded = fs::read(&file).unwrap();
     let offset = embedded.len();
     embedded.extend_from_slice(movie);
-    let upload = site.upload("", &[("motion.jpg", &embedded)], 202).await;
+    let upload = site.upload(&[("motion.jpg", &embedded)], 202).await;
     site.task(upload, true).await;
     let manifest = site.manifest().await;
     let p = &manifest["data"][0];
+    site.assert_media_keys(p["id"].as_str().unwrap(), "jpg", None)
+        .await;
     assert_eq!(
         p["video"],
         json!({"type":"motion-photo","offset":offset,"size":movie.len(),"presentationTimestamp":1234})
@@ -1832,7 +2916,7 @@ async fn embedded_motion_photo_and_conflicting_movie() {
     assert_eq!(range, movie);
     let dir = site.root.path().join("photos");
     let conflict = site
-        .upload("", &[("both.jpg", &embedded), ("both.mp4", movie)], 202)
+        .upload(&[("both.jpg", &embedded), ("both.mp4", movie)], 202)
         .await;
     let error = site.task(conflict, false).await;
     assert!(
@@ -1842,13 +2926,19 @@ async fn embedded_motion_photo_and_conflicting_movie() {
             .starts_with("video_conflict")
     );
     assert_eq!(error["kind"], "process");
-    assert_eq!(fs::read(dir.join("both.jpg")).unwrap(), embedded);
-    assert_eq!(fs::read(dir.join("both.mp4")).unwrap(), movie);
+    assert_eq!(
+        fs::read(site.job_path(&error, 0, "jpg").await).unwrap(),
+        embedded
+    );
+    assert_eq!(
+        fs::read(site.job_path(&error, 0, "mp4").await).unwrap(),
+        movie
+    );
     fs::write(dir.join("live.mp4"), b"do not replace").unwrap();
     let upload = site
-        .upload("", &[("live.jpg", &bytes), ("live.mp4", movie)], 202)
+        .upload(&[("live.jpg", &bytes), ("live.mp4", movie)], 202)
         .await;
-    site.task(upload, false).await;
+    site.task(upload, true).await;
     assert!(!dir.join("live.jpg").exists());
     assert_eq!(fs::read(dir.join("live.mp4")).unwrap(), b"do not replace");
 }
@@ -1866,15 +2956,13 @@ async fn rechecks_local_prefix_when_the_directory_changes() {
     )
     .await;
     let bytes = image_bytes(site.root.path(), false);
-    let request = site.upload("", &[("pic.jpg", &bytes)], 202).await;
+    let request = site.upload(&[("pic.jpg", &bytes)], 202).await;
     site.task(request, true).await;
-    assert_eq!(site.sync().await["total"], 0);
     let manifest = site.manifest().await;
     let path = site.root.path().join("photos/nested");
     let moved = site.root.path().join("moved");
     fs::rename(&path, &moved).unwrap();
-    let missing_mount = site.data("POST", "/api/admin/sync", Value::Null, 200).await;
-    site.task(missing_mount, false).await;
+
     assert_eq!(site.manifest().await, manifest);
 
     std::os::unix::fs::symlink(&moved, &path).unwrap();
@@ -1886,7 +2974,7 @@ async fn rechecks_local_prefix_when_the_directory_changes() {
         404,
     )
     .await;
-    let error = site.upload("", &[("copy.jpg", &bytes)], 502).await;
+    let error = site.upload(&[("copy.jpg", &bytes)], 502).await;
     assert_eq!(error["error"], "bad_path");
     site.request(
         "GET",
@@ -1897,8 +2985,12 @@ async fn rechecks_local_prefix_when_the_directory_changes() {
     )
     .await;
     assert!(!moved.join("year/copy.jpg").exists());
-    let sync = site.data("POST", "/api/admin/sync", Value::Null, 200).await;
-    site.task(sync, false).await;
+    site.task(
+        site.batch("rebuild", manifest["data"][0]["id"].as_str().unwrap())
+            .await,
+        false,
+    )
+    .await;
     assert_eq!(site.get("/api/admin/summary").await["missing"], 0);
 }
 
@@ -1921,26 +3013,62 @@ async fn recognizes_extended_webp_and_rejects_misnamed_images() {
     );
     let webp = fs::read(out).unwrap();
     assert_eq!(&webp[12..16], b"VP8X");
-    let upload = site
-        .upload(
-            "",
-            &[
-                ("photo.webp", &webp),
-                ("mismatch.png", &jpg),
-                ("mismatch.avif", include_bytes!("fixtures/ten-bit.heic")),
-                ("mismatch.heic", include_bytes!("fixtures/rotated.avif")),
-            ],
-            202,
-        )
+    site.task(site.upload(&[("photo.webp", &webp)], 202).await, true)
         .await;
-    let result = site.task(upload, false).await;
-    assert_eq!(result["failed"], 3);
+    let result = site
+        .task(site.upload(&[("mismatch.png", &jpg)], 202).await, false)
+        .await;
+    for bad in [
+        (
+            "mismatch.avif",
+            include_bytes!("fixtures/ten-bit.heic").as_slice(),
+        ),
+        (
+            "mismatch.heic",
+            include_bytes!("fixtures/rotated.avif").as_slice(),
+        ),
+    ] {
+        let failure = site.task(site.upload(&[bad], 202).await, false).await;
+        assert_eq!(failure["message"], "bad_image");
+    }
     let manifest = site.manifest().await;
     assert_eq!(manifest["data"].as_array().unwrap().len(), 1);
     assert_eq!(manifest["data"][0]["format"], "WEBP");
     assert_eq!(manifest["data"][0]["exif"]["Make"], "Kura");
     assert_eq!(result["kind"], "process");
-    assert_eq!(fs::read(root.join("photos/mismatch.png")).unwrap(), jpg);
+    let file = site.job_path(&result, 0, "png").await;
+    assert_eq!(fs::read(&file).unwrap(), jpg);
+    // Correcting a filename resumes the failed processor without requiring
+    // dismissal and preserves the previous upload's tags and storage key.
+    let corrected = site
+        .upload_tags(&["Fixed"], &[("correct.jpg", &jpg)], 202)
+        .await;
+    let status = site
+        .wait_for_batch(corrected["id"].as_str().unwrap(), true)
+        .await;
+    assert_eq!(status["duplicates"], 1);
+    assert_eq!(
+        site.wait_for_job(result["id"].as_str().unwrap()).await["state"],
+        "done"
+    );
+    assert_eq!(site.manifest().await["data"].as_array().unwrap().len(), 2);
+    let fixed = site.get("/api/admin/photos?search=correct.jpg").await;
+    assert_eq!(fixed["items"][0]["tags"], json!(["Color", "Fixed"]));
+    let photo = &site.get("/api/admin/photos?search=correct.jpg").await["items"][0];
+    assert_eq!(photo["format"], "JPG");
+    assert_eq!(file.file_stem().unwrap().to_str().unwrap(), photo["id"]);
+    assert!(file.is_file() && !file.with_extension("jpg").exists());
+    let (headers, body) = site
+        .request(
+            "GET",
+            photo["originalUrl"].as_str().unwrap(),
+            &[],
+            vec![],
+            200,
+        )
+        .await;
+    assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(body, jpg);
 }
 
 #[tokio::test]
@@ -1975,6 +3103,7 @@ async fn publishes_all_afilmory_image_formats_and_gif() {
         .unwrap();
     let heic = include_bytes!("fixtures/ten-bit.heic");
     let heif = include_bytes!("fixtures/twelve-bit.heic");
+    let hif = [heic.as_slice(), b"\x00\x00\x00\x08free"].concat();
     let avif = include_bytes!("fixtures/rotated.avif");
     let deep_avif = include_bytes!("fixtures/twelve-bit.avif");
     let cases: &[(&str, &[u8], &str)] = &[
@@ -2014,20 +3143,26 @@ async fn publishes_all_afilmory_image_formats_and_gif() {
         ),
         ("photo.heic", heic, "image/heic"),
         ("photo.heif", heif, "image/heif"),
-        ("photo.HIF", heic, "image/heif"),
+        ("photo.HIF", &hif, "image/heif"),
         ("photo.gif", &gif, "image/gif"),
     ];
-    let files: Vec<_> = cases
-        .iter()
-        .map(|&(name, bytes, _)| (name, bytes))
-        .collect();
-    let upload = site.upload("", &files, 202).await;
-    site.task(upload, true).await;
+    let batch = uuid::Uuid::new_v4().simple().to_string();
+    for (i, &(name, bytes, _)) in cases.iter().enumerate() {
+        site.slot(&batch, i, &[(name, bytes)]).await;
+    }
+    site.wait_for_batch(&batch, true).await;
     let manifest = site.manifest().await;
     let photos = manifest["data"].as_array().unwrap();
     assert_eq!(photos.len(), cases.len());
+    let items = site.get("/api/admin/photos").await;
     for &(name, bytes, mime) in cases {
-        let p = photos.iter().find(|p| p["s3Key"] == name).unwrap();
+        let found = items["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["originalName"] == name)
+            .unwrap();
+        let p = photos.iter().find(|p| p["id"] == found["id"]).unwrap();
         let rotated = name == "rotated.avif";
         let (w, h) = if rotated { (80, 128) } else { (128, 80) };
         assert_eq!(p["width"], w, "{name}");
@@ -2048,4 +3183,306 @@ async fn publishes_all_afilmory_image_formats_and_gif() {
         assert!(thumb.get_pixel(w / 4, h / 4)[0] > 220, "{name}");
         assert!(thumb.get_pixel(3 * w / 4, 3 * h / 4)[2] > 220, "{name}");
     }
+}
+#[tokio::test]
+async fn duplicates_merge_only_new_tags_and_never_republish() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let image = include_bytes!("fixtures/stripes.png");
+    let batch = uuid::Uuid::new_v4().simple().to_string();
+    site.slot(&batch, 0, &[("2025-03-08_Sea.PNG", image)]).await;
+    site.slot(&batch, 1, &[("renamed.png", image)]).await;
+    let state = site.wait_for_batch(&batch, true).await;
+    assert_eq!(state["state"], "done");
+    assert_eq!(state["duplicates"], 1);
+    assert_eq!(state["results"]["0"]["state"], "done");
+    assert_eq!(state["results"]["1"]["state"], "duplicate");
+    let manifest = site.manifest().await;
+    let p = &manifest["data"][0];
+    let id = p["id"].as_str().unwrap();
+    assert_eq!(state["results"]["1"]["photoId"], id);
+    assert_eq!(id.len(), 32);
+    assert_eq!(&id[12..13], "4");
+    assert_eq!(p["title"], "Sea");
+    assert_eq!(p["dateTaken"], "2025-03-08T00:00:00Z");
+    assert_eq!(p["s3Key"], format!("{id}.png"));
+    assert_eq!(p["tags"], json!(["Color"]));
+    let root = site.root.path().join("photos");
+    let path = root.join(original_key(id, "png"));
+    assert_eq!(fs::read(&path).unwrap(), image);
+    assert!(!root.join("2025-03-08_Sea.PNG").exists());
+    site.data(
+        "PATCH",
+        &format!("{STUDIO}photos/{id}"),
+        json!({"title":"Edited","description":"Retained","tags":["青","Sea"]}),
+        204,
+    )
+    .await;
+    let other = site
+        .upload_tags(
+            &[" 青 ", "Sea", "Lake", "Lake"],
+            &[("renamed.png", image)],
+            202,
+        )
+        .await;
+    let result = site.task(other.clone(), true).await;
+    assert_eq!(result["kind"], "upload");
+    assert_eq!(result["duplicates"], 1);
+    assert_eq!(result["addedTags"], 1);
+    let batch = other["id"].as_str().unwrap();
+    let status = site.get(&format!("{STUDIO}uploads/{batch}")).await;
+    assert_eq!(status["state"], "done");
+    assert_eq!(status["pending"], json!({}));
+    assert_eq!(
+        status["results"]["0"],
+        json!({"photoId":id,"state":"duplicate","addedTags":1})
+    );
+    let files = site.get(&format!("{STUDIO}jobs/{batch}/files")).await;
+    assert_eq!(files[0]["name"], "renamed.png");
+    assert_eq!(files[0]["state"], "duplicate");
+    let after = site.manifest().await;
+    assert_eq!(after["data"].as_array().unwrap().len(), 1);
+    assert_eq!(after["data"][0]["tags"], json!(["青", "Sea", "Lake"]));
+    assert_eq!(after["data"][0]["title"], "Edited");
+    assert_eq!(after["data"][0]["description"], "Retained");
+    assert_eq!(after["data"][0]["thumbnailUrl"], p["thumbnailUrl"]);
+    let listing = site.get("/api/admin/photos?search=2025-03-08").await;
+    assert_eq!(listing["items"][0]["originalName"], "2025-03-08_Sea.PNG");
+    for response in [&listing, &after, &files, &status] {
+        assert!(!response.to_string().contains("originals/"));
+    }
+    site.batch("remove", id).await;
+    site.task(
+        site.upload_tags(&["Hidden"], &[("other.png", image)], 202)
+            .await,
+        true,
+    )
+    .await;
+    assert_eq!(site.manifest().await["data"], json!([]));
+    let hidden = site
+        .get("/api/admin/photos?status=removed&tag=Hidden")
+        .await;
+    assert_eq!(hidden["items"][0]["id"], id);
+    assert_eq!(shard_file_count(&root.join("thumbnails")), 1);
+    assert_eq!(fs::read_dir(root.join("uploads")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(root.join("originals")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    site.task(site.batch("delete", id).await, true).await;
+    assert!(!path.exists());
+    site.task(site.upload(&[("new.png", image)], 202).await, true)
+        .await;
+    assert_ne!(site.manifest().await["data"][0]["id"], id);
+}
+
+#[tokio::test]
+async fn same_names_and_concurrent_requests_get_one_photo_per_content() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let one = image_bytes(site.root.path(), false);
+    let two = image_bytes(site.root.path(), true);
+    let a = [("same.jpg", one.as_slice()), ("same.jpg", two.as_slice())];
+    let b = [("copy.jpg", one.as_slice())];
+    let (first, second, other) = tokio::join!(
+        site.upload_tags(&["A"], &a[..1], 202),
+        site.upload_tags(&["A"], &a[1..], 202),
+        site.upload_tags(&["B"], &b, 202)
+    );
+    site.task(first, true).await;
+    site.task(second, true).await;
+    site.task(other, true).await;
+    let listing = site.get("/api/admin/photos?tag=A").await;
+    let entries = listing["items"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_ne!(entries[0]["id"], entries[1]["id"]);
+    let tagged = site.get("/api/admin/photos?tag=B").await;
+    assert_eq!(tagged["items"].as_array().unwrap().len(), 1);
+    let tasks = site.get("/api/admin/jobs").await;
+    assert_eq!(
+        tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|j| j["kind"] == "process")
+            .map(|j| j["total"].as_u64().unwrap())
+            .sum::<u64>(),
+        2
+    );
+    let batch = uuid::Uuid::new_v4().simple().to_string();
+    site.slot(&batch, 0, &a[..1]).await;
+    site.slot(&batch, 1, &a[1..]).await;
+    let result = site.wait_for_batch(&batch, true).await;
+    assert_eq!(result["duplicates"], 2);
+    let ambiguous = site
+        .upload(
+            &[
+                ("same.jpg", &one),
+                ("same.jpg", &two),
+                ("same.mov", QUICKTIME_HEADER),
+            ],
+            400,
+        )
+        .await;
+    assert_eq!(ambiguous["error"], "bad_upload");
+}
+
+#[tokio::test]
+async fn tag_manager_merges_associations_and_preserves_edits_across_rebuilds() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let photo = include_bytes!("fixtures/stripes.png");
+    let other = include_bytes!("fixtures/stripes.webp");
+    site.task(
+        site.upload_tags(&["Trip", "Blue"], &[("a.png", photo)], 202)
+            .await,
+        true,
+    )
+    .await;
+    site.task(
+        site.upload_tags(&["Trip"], &[("b.webp", other)], 202).await,
+        true,
+    )
+    .await;
+    let b = site.get("/api/admin/photos?search=b.webp").await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    site.batch("remove", &b).await;
+    let before = site.manifest().await;
+    let tags = "/api/admin/tags";
+    site.data("POST", tags, json!({"name":"  雪 "}), 204).await;
+    site.data("POST", tags, json!({"name":"雪"}), 409).await;
+    site.data("POST", tags, json!({"name":" "}), 400).await;
+    let rows = site.get(tags).await;
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[0]["name"], "Blue");
+    assert_eq!(rows[1]["name"], "Trip");
+    assert_eq!(rows[1]["count"], 2);
+    assert_eq!(rows[1]["visible"], 1);
+    assert_eq!(rows[1]["removed"], 1);
+    assert_eq!(rows[2]["count"], 0);
+    let blue = format!("{tags}/{}", rows[0]["id"]);
+    let trip = format!("{tags}/{}", rows[1]["id"]);
+    site.data("PATCH", &trip, json!({"name":"Blue"}), 409).await;
+    site.data("PATCH", &trip, json!({"name":"Travel"}), 204)
+        .await;
+    assert_eq!(
+        site.manifest().await["data"][0]["tags"],
+        json!(["Travel", "Blue"])
+    );
+    site.data(
+        "POST",
+        &format!("{trip}/merge"),
+        json!({"targetId":rows[1]["id"]}),
+        400,
+    )
+    .await;
+    site.data(
+        "POST",
+        &format!("{trip}/merge"),
+        json!({"targetId":rows[0]["id"]}),
+        204,
+    )
+    .await;
+    assert_eq!(site.manifest().await["data"][0]["tags"], json!(["Blue"]));
+    assert_eq!(site.get(tags).await[0]["count"], 2);
+    assert_eq!(
+        site.get("/api/admin/photos?status=removed&tag=Blue").await["items"][0]["id"],
+        b
+    );
+    assert_eq!(
+        site.get("/api/admin/photos?search=Travel").await["items"],
+        json!([])
+    );
+    assert_eq!(
+        site.manifest().await["data"][0]["thumbnailUrl"],
+        before["data"][0]["thumbnailUrl"]
+    );
+    site.data(
+        "PUT",
+        "/api/admin/storage",
+        json!({"driver":"local","prefix":"other"}),
+        204,
+    )
+    .await;
+    assert_eq!(site.get(tags).await, json!([]));
+    site.request("DELETE", &blue, &[], vec![], 404).await;
+    site.data("POST", tags, json!({"name":"Blue"}), 204).await;
+    let foreign = site.get(tags).await[0]["id"].clone();
+    site.data("PUT", "/api/admin/storage", json!({"driver":"local"}), 204)
+        .await;
+    site.data(
+        "POST",
+        &format!("{blue}/merge"),
+        json!({"targetId":foreign}),
+        404,
+    )
+    .await;
+    site.request("DELETE", &blue, &[], vec![], 204).await;
+    assert_eq!(site.get(tags).await.as_array().unwrap().len(), 1);
+    assert_eq!(site.manifest().await["data"][0]["tags"], json!([]));
+    site.batch("restore", &b).await;
+    assert_eq!(site.rebuild().await["total"], 2);
+    let photos = site.manifest().await;
+    assert_eq!(photos["data"].as_array().unwrap().len(), 2);
+    assert!(
+        photos["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["tags"] == json!([]))
+    );
+}
+
+#[tokio::test]
+async fn live_photo_identity_includes_both_files_in_any_order() {
+    let mut site = Site::new().await;
+    site.sign_in(true).await;
+    let image = include_bytes!("fixtures/stripes.png");
+    let movie = QUICKTIME_HEADER;
+    let changed = [movie, b"other"].concat();
+    let batch = uuid::Uuid::new_v4().simple().to_string();
+    site.slot(&batch, 0, &[("still.png", image)]).await;
+    site.slot(&batch, 2, &[("one.MOV", movie), ("one.PNG", image)])
+        .await;
+    site.slot(&batch, 3, &[("two.png", image), ("two.mp4", movie)])
+        .await;
+    site.slot(&batch, 1, &[("three.png", image), ("three.mov", &changed)])
+        .await;
+    let status = site.wait_for_batch(&batch, true).await;
+    assert_eq!(status["duplicates"], 1);
+    assert_eq!(
+        status["results"]["3"]["photoId"],
+        status["results"]["2"]["photoId"]
+    );
+    assert_eq!(status["results"]["3"]["state"], "duplicate");
+    assert_eq!(status["results"].as_object().unwrap().len(), 4);
+    let pair = site
+        .upload(&[("different.png", image), ("different.mov", movie)], 202)
+        .await;
+    assert_eq!(site.task(pair, true).await["duplicates"], 1);
+    let photos = site.manifest().await;
+    assert_eq!(photos["data"].as_array().unwrap().len(), 3);
+    assert!(!photos.to_string().contains("originals/"));
+    assert_eq!(site.rebuild().await["total"], 3);
+    let physical = site.root.path().join("photos/originals");
+    assert_eq!(
+        fs::read_dir(physical)
+            .unwrap()
+            .map(|dir| fs::read_dir(dir.unwrap().path()).unwrap().count())
+            .sum::<usize>(),
+        5
+    );
+    let id = status["results"]["2"]["photoId"].as_str().unwrap();
+    let video = site
+        .root
+        .path()
+        .join("photos")
+        .join(original_key(id, "mov"));
+    fs::write(&video, &changed).unwrap();
+    let failed = site.task(site.batch("rebuild", id).await, false).await;
+    assert!(failed["message"].as_str().unwrap().starts_with("changed"));
+    assert_eq!(site.get("/api/admin/summary").await["missing"], 1);
+    fs::write(&video, movie).unwrap();
+    site.task(site.batch("rebuild", id).await, true).await;
+    assert_eq!(site.get("/api/admin/summary").await["missing"], 0);
 }

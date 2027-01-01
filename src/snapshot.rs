@@ -25,9 +25,12 @@ pub struct Snapshot {
 }
 
 #[derive(FromRow)]
-struct Entry {
+pub struct Entry {
     #[sqlx(json)]
-    photo: Photo,
+    pub photo: Photo,
+    pub key: String,
+    pub video: Option<String>,
+    pub revision: String,
     created_at: i64,
     rowid: i64,
 }
@@ -108,16 +111,16 @@ impl PhotoIndex {
         previous: Option<(&Arc<Self>, &HashSet<String>)>,
     ) -> Result<Arc<Self>> {
         let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT json_patch(p.item,p.edits) AS photo,p.created_at,p.rowid FROM ",
+            "SELECT p.photo,p.key,p.video,p.revision,p.created_at,p.sequence AS rowid FROM ",
         );
         if let Some((_, ids)) = previous {
             // Start with the changed IDs and look up each one by primary key.
             query
                 .push("json_each(")
                 .push_bind(Json(ids))
-                .push(") ids CROSS JOIN photos p ON p.id=ids.value");
+                .push(") ids CROSS JOIN library_photos p ON p.id=ids.value");
         } else {
-            query.push("photos p");
+            query.push("library_photos p");
         }
         query
             .push(" WHERE p.status='visible' AND p.source=")
@@ -236,12 +239,13 @@ impl Snapshot {
         Ok(Self::new(source, site, photos))
     }
 
+    pub fn entry(&self, id: &str) -> Result<&Entry> {
+        let i = self.photos.by_id.get(id).ok_or(Error::MISSING)?;
+        Ok(&self.photos.entries[*i])
+    }
+
     pub fn photo(&self, id: &str) -> Result<&Photo> {
-        self.photos
-            .by_id
-            .get(id)
-            .map(|i| &self.photos.entries[*i].photo)
-            .ok_or(Error::MISSING)
+        Ok(&self.entry(id)?.photo)
     }
 }
 

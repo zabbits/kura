@@ -27,7 +27,6 @@ export type Site = {
   regionLabels: 'edge' | 'floating'
   icp: string
   police: string
-  scanMinutes: number
   thumbSize: number
   quality: number
 }
@@ -53,7 +52,7 @@ export type OidcSettings = {
   callbackUrl: string
   subject: string | null
 }
-export type Settings = { site: Site, storage: StorageConfig, oidc: OidcSettings, origin: string, localRoot: string }
+export type Settings = { site: Site, storage: StorageConfig, sourceId: string, oidc: OidcSettings, origin: string }
 export type Summary = {
   visible: number
   removed: number
@@ -68,7 +67,16 @@ export type Summary = {
 }
 
 export type LibraryStatus = 'visible' | 'removed' | 'missing'
-export type Page = LibraryStatus | 'jobs' | 'settings' | 'comments'
+export type Page = LibraryStatus | 'tags' | 'jobs' | 'settings' | 'comments'
+
+export type Tag = {
+  id: number
+  name: string
+  count: number
+  visible: number
+  removed: number
+  missing: number
+}
 
 export type Photo = {
   id: string
@@ -83,7 +91,7 @@ export type Photo = {
   width: number
   height: number
   format: string
-  s3Key: string
+  originalName: string
   exif: {
     Make?: string
     Model?: string
@@ -104,9 +112,12 @@ export type Photo = {
 export type Photos = { items: Photo[], more: boolean }
 export type Job = {
   id: string
-  kind: 'upload' | 'process' | 'sync' | 'delete' | 'rebuild'
+  kind: 'upload' | 'process' | 'delete' | 'rebuild'
   uploadId?: string
+  batchId?: string
   hasFiles: boolean
+  duplicates: number
+  addedTags: number
   state: 'queued' | 'running' | 'done' | 'failed'
   done: number
   total: number
@@ -118,8 +129,11 @@ export type Job = {
 
 export type JobFile = {
   idx: number
-  key: string
-  state: 'queued' | 'storing' | 'stored' | 'processing' | 'saving' | 'done' | 'failed'
+  jobId: string
+  name: string
+  photoId: string
+  addedTags: number
+  state: 'queued' | 'storing' | 'stored' | 'processing' | 'saving' | 'done' | 'duplicate' | 'failed'
   error: string | null
   updated: number
 }

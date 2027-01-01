@@ -1,7 +1,6 @@
 mod uploads;
 
 use std::{
-    collections::HashSet,
     convert::Infallible,
     time::{Duration, Instant},
 };
@@ -24,34 +23,31 @@ use tokio::fs;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::{
-    App, auth,
+    App,
     error::{Error, Result},
-    id,
     library::{self, Library},
 };
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Work {
-    Upload { tags: Vec<String> },
-    Process { tags: Vec<String> },
-    Sync,
+    Upload,
+    Process,
     Rebuild { ids: Vec<String> },
     Delete { ids: Vec<String> },
 }
 impl Work {
     fn kind(&self) -> &'static str {
         match self {
-            Self::Upload { .. } => "upload",
-            Self::Process { .. } => "process",
-            Self::Sync => "sync",
+            Self::Upload => "upload",
+            Self::Process => "process",
             Self::Rebuild { .. } => "rebuild",
             Self::Delete { .. } => "delete",
         }
     }
     fn size(&self) -> usize {
         match self {
-            Self::Upload { .. } | Self::Process { .. } | Self::Sync => 0,
+            Self::Upload | Self::Process => 0,
             Self::Rebuild { ids } | Self::Delete { ids } => ids.len(),
         }
     }
@@ -62,8 +58,13 @@ struct Job {
     id: String,
     #[serde(rename = "uploadId", skip_serializing_if = "Option::is_none")]
     upload_id: Option<String>,
+    #[serde(rename = "batchId", skip_serializing_if = "Option::is_none")]
+    batch_id: Option<String>,
     #[serde(rename = "hasFiles")]
     has_files: bool,
+    duplicates: i64,
+    #[serde(rename = "addedTags")]
+    added_tags: i64,
     kind: String,
     state: String,
     done: i64,
@@ -87,15 +88,6 @@ pub async fn enqueue(app: &App, source: &str, id: &str, work: Work) -> Result<Js
     if app.snapshot.load().source.id != source {
         return Err(Error::conflict("source_changed"));
     }
-    if matches!(work, Work::Sync)
-        && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE kind='sync' AND state IN ('queued','running'))",
-        )
-        .fetch_one(&app.db)
-        .await?
-    {
-        return Err(Error::conflict("sync_pending"));
-    }
     sqlx::query("INSERT INTO jobs(id,source,kind,total,payload) VALUES(?,?,?,?,?)")
         .bind(id)
         .bind(source)
@@ -111,32 +103,42 @@ pub async fn enqueue(app: &App, source: &str, id: &str, work: Work) -> Result<Js
 
 async fn list(State(app): State<App>) -> Result<Json<Vec<Job>>> {
     let source = app.snapshot.load().source.id.clone();
-    Ok(Json(
-        sqlx::query_as(
-            "SELECT id,upload_id,kind,state,done,total,failed,message,created,updated,
-                    EXISTS(SELECT 1 FROM job_files WHERE job_id=jobs.id) AS has_files
-             FROM jobs WHERE source=? ORDER BY CASE state
-             WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END,
-             updated DESC,rowid DESC LIMIT 100",
-        )
-        .bind(source)
-        .fetch_all(&app.db)
-        .await?,
-    ))
+    let jobs: Vec<Job> = sqlx::query_as(
+        "WITH activity AS (
+            SELECT min(j.id) AS id,j.batch_id,j.kind,
+                CASE WHEN count(*)=1 THEN j.upload_id END AS upload_id,
+                min(CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1
+                    WHEN 'failed' THEN 2 ELSE 3 END) AS priority,
+                sum(j.done) AS done,sum(j.total) AS total,
+                sum(max(j.failed,j.state='failed')) AS failed,
+                CASE WHEN count(*)=1 THEN j.message ELSE '' END AS message,
+                min(j.created) AS created,max(j.updated) AS updated,max(j.rowid) AS sequence,
+                count(f.job_id)>0 AS has_files,coalesce(sum(f.duplicate),0) AS duplicates,
+                coalesce(sum(CASE WHEN f.processor_id IS NULL OR p.state='done'
+                    THEN f.added_tags END),0) AS added_tags
+            FROM jobs j LEFT JOIN job_files f ON f.job_id=j.id
+            LEFT JOIN jobs p ON f.duplicate AND p.id=f.processor_id
+            WHERE j.source=? GROUP BY coalesce(j.batch_id,j.id),j.kind
+         )
+         SELECT *,CASE priority WHEN 0 THEN 'running' WHEN 1 THEN 'queued'
+            WHEN 2 THEN 'failed' ELSE 'done' END AS state
+         FROM activity ORDER BY priority,updated DESC,sequence DESC LIMIT 100",
+    )
+    .bind(source)
+    .fetch_all(&app.db)
+    .await?;
+    Ok(Json(jobs))
 }
 
-async fn retry(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
-    let _lock = app.writer.lock().await;
-    let source = app.snapshot.load().source.id.clone();
-    let mut tx = app.db.begin().await?;
+async fn requeue(db: &mut sqlx::SqliteConnection, source: &str, id: &str) -> Result<()> {
     let changed = sqlx::query(
         "UPDATE jobs SET state='queued',failed=0,message='',updated=unixepoch(),
          done=(SELECT count(*) FROM job_files WHERE job_id=jobs.id AND state IN ('stored','done'))
          WHERE id=? AND source=? AND state='failed'",
     )
-    .bind(&id)
+    .bind(id)
     .bind(source)
-    .execute(&mut *tx)
+    .execute(&mut *db)
     .await?
     .rows_affected();
     if changed == 0 {
@@ -146,9 +148,17 @@ async fn retry(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Va
         "UPDATE job_files SET state='queued',error=NULL,updated=unixepoch()
                  WHERE job_id=? AND state NOT IN ('stored','done')",
     )
-    .bind(&id)
-    .execute(&mut *tx)
+    .bind(id)
+    .execute(&mut *db)
     .await?;
+    Ok(())
+}
+
+async fn retry(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
+    let _lock = app.writer.lock().await;
+    let source = app.snapshot.load().source.id.clone();
+    let mut tx = app.db.begin().await?;
+    requeue(&mut tx, &source, &id).await?;
     tx.commit().await?;
     app.uploads.notify_one();
     app.work.notify_one();
@@ -157,9 +167,17 @@ async fn retry(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Va
 }
 
 async fn discard(State(app): State<App>, Path(id): Path<String>) -> Result<StatusCode> {
-    let lock = app.writer.lock().await;
     let source = app.snapshot.load().source.clone();
+    // Read back potentially large objects without blocking the gallery writer.
+    let partials = uploads::incomplete(&app, &source, &id).await?;
+    let lock = app.writer.lock().await;
+    if app.snapshot.load().source.id != source.id {
+        return Err(Error::conflict("source_changed"));
+    }
     let pending = uploads::unfinished(&app, &id).await?;
+    for partial in partials {
+        partial.discard(&app, &source, &id).await?;
+    }
     let kind: String = sqlx::query_scalar(
         "DELETE FROM jobs WHERE id=? AND source=? AND state='failed' RETURNING kind",
     )
@@ -168,26 +186,13 @@ async fn discard(State(app): State<App>, Path(id): Path<String>) -> Result<Statu
     .fetch_one(&app.db)
     .await?;
     drop(lock);
-    if kind == "upload" {
-        for file in &pending {
-            uploads::cleanup(&app.db, &source, &id, file).await;
-        }
-        let _ = fs::remove_dir_all(app.cfg.data.join("staging").join(id)).await;
+    if kind == "upload"
+        && let Some(file) = pending
+    {
+        uploads::cleanup(&app.db, &source, &id, &file).await;
     }
     app.signal("jobs");
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn sync(State(app): State<App>) -> Result<Json<Value>> {
-    let source = app.snapshot.load().source.id.clone();
-    enqueue(&app, &source, &id(), Work::Sync).await
-}
-
-pub fn tags_ok(tags: &[String]) -> bool {
-    tags.len() <= 100
-        && tags
-            .iter()
-            .all(|s| !s.trim().is_empty() && s.len() <= 255 && !s.chars().any(char::is_control))
 }
 
 struct Progress<'a> {
@@ -198,33 +203,20 @@ struct Progress<'a> {
     failed: i64,
     errors: Vec<String>,
     last_update: Instant,
-    last_publish: Option<Instant>,
+    last_publish: Instant,
 }
 
 impl<'a> Progress<'a> {
     async fn start(app: &'a App, id: &'a str, total: usize) -> Result<Self> {
-        Self::new(app, id, total as i64, 0).await
-    }
-
-    async fn resume(app: &'a App, id: &'a str, pending: usize) -> Result<Self> {
-        // Include successful files from earlier attempts in the batch counts.
-        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM job_files WHERE job_id=?")
-            .bind(id)
-            .fetch_one(&app.db)
-            .await?;
-        Self::new(app, id, total, total - pending as i64).await
-    }
-
-    async fn new(app: &'a App, id: &'a str, total: i64, done: i64) -> Result<Self> {
         let progress = Self {
-            app,
             id,
-            total,
-            done,
+            app,
+            total: total as i64,
+            done: 0,
             failed: 0,
             errors: vec![],
             last_update: Instant::now(),
-            last_publish: Some(Instant::now()),
+            last_publish: Instant::now(),
         };
         progress.record().await?;
         Ok(progress)
@@ -259,12 +251,9 @@ impl<'a> Progress<'a> {
             self.record().await?;
             self.last_update = Instant::now();
         }
-        if self.done < self.total
-            && let Some(last) = &mut self.last_publish
-            && last.elapsed() >= Duration::from_secs(5)
-        {
+        if self.done < self.total && self.last_publish.elapsed() >= Duration::from_secs(5) {
             library::publish(self.app).await?;
-            *last = Instant::now();
+            self.last_publish = Instant::now();
         }
         Ok(())
     }
@@ -281,11 +270,13 @@ fn reason(error: &anyhow::Error) -> &'static str {
         return "database_failed";
     }
     match error.to_string().as_str() {
-        "File already exists" => "duplicate",
+        "File already exists" => "storage_conflict",
+        "bad_tags" => "bad_tags",
+        "Upload pending" => "upload_pending",
         "Photo was removed" => "removed",
         "Photo is published" => "published",
-        "Object changed since last sync"
-        | "Video changed since last sync"
+        "Object changed since indexing"
+        | "Video changed since indexing"
         | "Object changed during processing" => "changed",
         "File exceeds size limit" | "Too many pixels" => "file_too_large",
         "Symbolic links aren't supported" => "bad_path",
@@ -300,29 +291,32 @@ const IN_FLIGHT: usize = 2;
 async fn run(app: &App, id: &str, work: Work) -> anyhow::Result<()> {
     let lib = &Library::new(app, app.snapshot.load().source.clone());
     match work {
-        Work::Upload { .. } => uploads::store(app, lib, id).await?,
-        Work::Process { tags } => uploads::process(app, lib, id, &tags).await?,
-        Work::Sync | Work::Rebuild { .. } => {
-            let filter = match &work {
-                Work::Rebuild { ids } => Some(ids.as_slice()),
-                _ => None,
-            };
-            let plan = lib.plan(filter).await?;
-            let mut progress = Progress::start(app, id, plan.imports.len()).await?;
-            let mut prepared = stream::iter(plan.imports)
-                .map(|(key, video)| async move {
-                    let result = lib.prepare_import(&key, video.as_deref()).await;
-                    (key, result)
+        Work::Upload => uploads::store(app, lib, id).await?,
+        Work::Process => uploads::process(app, lib, id).await?,
+        Work::Rebuild { ids } => {
+            let files = lib.originals(&ids).await?;
+            let mut progress = Progress::start(app, id, files.len()).await?;
+            let mut prepared = stream::iter(files)
+                .map(|original| async move {
+                    let result = lib.prepare(&original).await;
+                    (original, result)
                 })
                 .buffered(IN_FLIGHT);
-            while let Some((key, photo)) = prepared.next().await {
+            while let Some((original, photo)) = prepared.next().await {
                 let result = match photo {
-                    Ok(photo) => lib.save(photo, &[]).await,
+                    Ok(photo) => lib.save(&original, photo, None).await,
                     Err(e) => Err(e),
                 };
-                progress.tick(&key, result).await?;
+                if let Err(e) = &result
+                    && (e
+                        .downcast_ref::<opendal::Error>()
+                        .is_some_and(|e| e.kind() == opendal::ErrorKind::NotFound)
+                        || reason(e) == "changed")
+                {
+                    lib.mark_missing(&[original.photo_id]).await?;
+                }
+                progress.tick(&original.original_name, result).await?;
             }
-            lib.mark_missing(&plan.missing).await?;
         }
         Work::Delete { ids } => {
             let mut progress = Progress::start(app, id, ids.len()).await?;
@@ -361,15 +355,28 @@ async fn next(app: &App, uploads: bool) -> anyhow::Result<bool> {
         ""
     };
     let mut tx = app.db.begin().await?;
-    let state: String = sqlx::query_scalar(
+    sqlx::query(
         "UPDATE jobs SET state=CASE WHEN failed=0 AND ?1='' THEN 'done' ELSE 'failed' END,
-         message=CASE WHEN ?1='' THEN message ELSE ?1 END,updated=unixepoch()
-         WHERE id=?2 RETURNING state",
+         message=CASE WHEN ?1='' THEN message ELSE ?1 END,updated=unixepoch(),
+         done=CASE WHEN kind IN ('upload','process') THEN 1 ELSE done END,
+         failed=CASE WHEN kind IN ('upload','process') THEN ?1!='' ELSE failed END
+         WHERE id=?2",
     )
     .bind(message)
     .bind(&id)
-    .fetch_one(&mut *tx)
+    .execute(&mut *tx)
     .await?;
+    if !message.is_empty() {
+        // Expose the failure and its retry action in the same transaction.
+        sqlx::query(
+            "UPDATE job_files SET state='failed',error=?,updated=unixepoch()
+             WHERE job_id=? AND state NOT IN ('stored','done')",
+        )
+        .bind(message)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    }
     if uploads {
         uploads::schedule(&mut tx, &id).await?;
     }
@@ -377,9 +384,6 @@ async fn next(app: &App, uploads: bool) -> anyhow::Result<bool> {
     app.signal("jobs");
     if uploads {
         app.work.notify_one();
-    }
-    if uploads && state == "done" {
-        let _ = fs::remove_dir_all(app.cfg.data.join("staging").join(&id)).await;
     }
     sqlx::query("DELETE FROM jobs WHERE state='done' AND updated<unixepoch()-2592000")
         .execute(&app.db)
@@ -398,17 +402,10 @@ pub async fn recover(app: &App) -> anyhow::Result<()> {
     )
     .execute(&app.db)
     .await?;
-    let ids: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM jobs WHERE state!='done' AND kind='upload'")
-            .fetch_all(&app.db)
-            .await?;
-    let ids: HashSet<_> = ids.into_iter().collect();
+    // Remote decoders use a temporary local file only while processing.
     let mut dir = fs::read_dir(app.cfg.data.join("staging")).await?;
     while let Some(entry) = dir.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !ids.contains(&name)
-            && (name.starts_with(".tmp")
-                || (name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())))
+        if entry.file_name().to_string_lossy().starts_with(".tmp")
             && entry.file_type().await?.is_dir()
         {
             fs::remove_dir_all(entry.path()).await?;
@@ -419,14 +416,12 @@ pub async fn recover(app: &App) -> anyhow::Result<()> {
 
 pub async fn worker(app: App) {
     // Storage commits can proceed while ExifTool and the decoder are busy.
-    // Keep a single ordered publisher for processing, sync, rebuild and delete.
+    // Keep a single ordered publisher for processing, rebuild and delete.
     tokio::join!(queue(&app, true), queue(&app, false));
 }
 
 async fn queue(app: &App, uploads: bool) {
     let wake = if uploads { &app.uploads } else { &app.work };
-    let mut last = Instant::now();
-    let mut startup = true;
     loop {
         match next(app, uploads).await {
             Ok(true) => continue,
@@ -442,16 +437,6 @@ async fn queue(app: &App, uploads: bool) {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
         }
-        let interval = app.snapshot.load().site.scan_minutes;
-        if !uploads
-            && interval > 0
-            && (startup || last.elapsed() >= Duration::from_secs(u64::from(interval) * 60))
-            && auth::initialized(&app.db).await.unwrap_or(false)
-        {
-            let _ = sync(State(app.clone())).await;
-            last = Instant::now();
-        }
-        startup = false;
         tokio::select! {
             _ = wake.notified() => {},
             _ = tokio::time::sleep(Duration::from_secs(15)) => {},
@@ -472,11 +457,10 @@ pub fn routes(max_bytes: usize) -> Router<App> {
         .route(
             "/uploads",
             post(uploads::upload).layer(DefaultBodyLimit::max(
-                max_bytes.saturating_mul(8).saturating_add(1024 * 1024),
+                max_bytes.saturating_mul(2).saturating_add(1024 * 1024),
             )),
         )
         .route("/uploads/{id}", get(uploads::status))
-        .route("/sync", post(sync))
         .route("/jobs", get(list))
         .route("/jobs/{id}/files", get(uploads::details))
         .route("/jobs/{id}/retry", post(retry))

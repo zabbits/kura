@@ -10,7 +10,6 @@ import {
   notify,
   report,
   requireAuth,
-  sendTask,
   startOidc,
   useEvents,
   useJobs,
@@ -24,6 +23,7 @@ import type { IconName } from './icons'
 import { Library } from './Library'
 import type { Panel } from './Settings'
 import { SettingsPanel } from './Settings'
+import { TagManager } from './Tags'
 import type { Page, Session } from './types'
 import type { Question } from './ui'
 import { Brand, Button, Confirmation, Failure, Field, Language, Loader, SymbolIcon, Tool } from './ui'
@@ -157,6 +157,7 @@ const pages: Record<Page, IconName> = {
   removed: 'archive',
   missing: 'file-warning',
   comments: 'comment',
+  tags: 'tag',
   jobs: 'task',
   settings: 'settings-3',
 }
@@ -201,12 +202,12 @@ function Studio({ session }: { session: Session }) {
   const [question, setQuestion] = useState<Question>()
   const prompt = useDraftPrompt()
   const [dragging, setDragging] = useState(false)
-  const [filter, setFilter] = useState('')
-  const { data: settings, error: settingsError } = useSettings()
-  const { data: summary, error: summaryError } = useSummary()
+  const [filter, setFilter] = useState<string>(window.history.state?.kuraTag || '')
+  const { data: settings, error: settingsError, refetch: retrySettings } = useSettings()
+  const { data: summary, error: summaryError, refetch: retrySummary } = useSummary()
   const { data: jobs } = useJobs()
   const queue = jobs?.filter(active) ?? []
-  const importing = queue.some(job => job.state === 'running' && (job.kind === 'sync' || job.kind === 'process'))
+  const importing = queue.some(job => job.state === 'running' && job.kind === 'process')
   const failed = jobs?.filter(j => j.state === 'failed').length || 0
   const online = useEvents()
   useUnloadWarning()
@@ -226,6 +227,7 @@ function Studio({ session }: { session: Session }) {
       }
       position = target
       setRoute(next)
+      setFilter(window.history.state?.kuraTag || '')
       setOpen(false)
     }
     window.addEventListener('hashchange', onChange)
@@ -262,14 +264,6 @@ function Studio({ session }: { session: Session }) {
       window.removeEventListener('drop', drop)
     }
   }, [upload, question, prompt])
-  function sync() {
-    setQuestion({
-      title: t('grid.syncAsk'),
-      body: t('grid.syncHelp'),
-      action: t('grid.startSync'),
-      run: () => sendTask('sync'),
-    })
-  }
   function navigate(next: Route, tag = '') {
     if (next === route && filter === tag) {
       setOpen(false)
@@ -278,15 +272,18 @@ function Studio({ session }: { session: Session }) {
     leaveDraft(() => {
       setFilter(tag)
       if (next !== route) {
-        window.history.pushState({ kuraPosition: historyPosition(0) + 1 }, '', `#${next}`)
+        window.history.pushState({ kuraPosition: historyPosition(0) + 1, kuraTag: tag }, '', `#${next}`)
         setRoute(next)
+      }
+      else {
+        window.history.replaceState({ ...window.history.state, kuraTag: tag }, '')
       }
       setOpen(false)
     })
   }
   const showUpload = () => setUpload({ files: [] })
   function link(item: Page) {
-    const count = item === 'jobs' ? queue.length || failed : item === 'settings' ? null : summary?.[item]
+    const count = item === 'jobs' ? queue.length || failed : item === 'settings' || item === 'tags' ? null : summary?.[item]
     return (
       <button
         key={item}
@@ -305,8 +302,11 @@ function Studio({ session }: { session: Session }) {
       </button>
     )
   }
-  if (settingsError || summaryError) {
-    return <Failure error={(settingsError || summaryError)!} retry={() => window.location.reload()} />
+  if (!settings && settingsError) {
+    return <Failure error={settingsError} retry={() => void retrySettings()} />
+  }
+  if (!summary && summaryError) {
+    return <Failure error={summaryError} retry={() => void retrySummary()} />
   }
   if (!settings || !summary) {
     return <Loader />
@@ -342,12 +342,13 @@ function Studio({ session }: { session: Session }) {
         {link('removed')}
         {link('missing')}
         <div className="sidebar-label">{t('nav.manage')}</div>
+        {link('tags')}
         {link('comments')}
         {link('jobs')}
         {link('settings')}
         {summary.tags.length > 0 && (
           <>
-            <div className="sidebar-label">{t('nav.tags')}</div>
+            <div className="sidebar-label">{t('nav.quickTags')}</div>
             {summary.tags.slice(0, 12).map(tag => (
               <button
                 type="button"
@@ -377,7 +378,7 @@ function Studio({ session }: { session: Session }) {
           <Button
             className="storage-link"
             kind="quiet"
-            icon={local ? 'folder' : 'cloud'}
+            icon={local ? 'storage' : 'cloud'}
             title={storageLabel}
             aria-label={`${t('nav.storage')} · ${storageLabel}`}
             onClick={() => navigate('settings/storage')}
@@ -421,15 +422,6 @@ function Studio({ session }: { session: Session }) {
           )}
           {(library || page === 'jobs') && (
             <div className="top-actions">
-              <Button
-                className="sync-action"
-                icon="refresh-2"
-                onClick={sync}
-                aria-label={t('grid.sync')}
-                title={t('grid.sync')}
-              >
-                <span>{t('grid.sync')}</span>
-              </Button>
               <Button icon="upload" kind="primary" onClick={showUpload}>
                 {t('grid.upload')}
               </Button>
@@ -443,10 +435,11 @@ function Studio({ session }: { session: Session }) {
             mobile={mobile}
             status={page}
             tag={filter}
-            clearTag={() => setFilter('')}
+            clearTag={() => navigate(page)}
             ask={setQuestion}
           />
         )}
+        {page === 'tags' && <TagManager ask={setQuestion} show={navigate} />}
         {page === 'jobs' && <Activity ask={setQuestion} />}
         {page === 'comments' && <Discussion ask={setQuestion} enabled={session.github && settings.site.comments} />}
         {page === 'settings' && (
@@ -472,7 +465,7 @@ function Studio({ session }: { session: Session }) {
           close={prompt.respond}
         />
       )}
-      <Uploads draft={upload} limit={session.maxBytes} select={setUpload} />
+      <Uploads draft={upload} limit={session.maxBytes} source={settings.sourceId} select={setUpload} />
       {dragging && (
         <div className="drag-cover">
           <SymbolIcon name="upload" size={38} />
@@ -485,7 +478,7 @@ function Studio({ session }: { session: Session }) {
 
 export function Dashboard() {
   const session = useSession()
-  if (session.error) {
+  if (!session.data && session.error) {
     return <Failure error={session.error} retry={() => void session.refetch()} />
   }
   if (!session.data) {
